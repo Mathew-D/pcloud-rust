@@ -71,9 +71,9 @@
 
             doCheck = false; # `cargo test` needs a display for some crates; run manually
 
-            # fusermount3 must be on PATH when the daemon mounts; zenity
-            # provides the tray's credential/2FA dialogs. wrapGAppsHook4
-            # supplies GTK's runtime environment.
+            # Prefer NixOS's setuid fusermount3 wrapper over the raw fuse3
+            # store binary; zenity provides the tray's credential/2FA dialogs.
+            # wrapGAppsHook4 supplies GTK's runtime environment.
             postInstall = ''
               install -Dm644 pcloudrs.desktop $out/share/applications/pcloudrs.desktop
               substituteInPlace $out/share/applications/pcloudrs.desktop \
@@ -82,7 +82,7 @@
               install -Dm644 LICENSE $out/share/licenses/pcloudrs/LICENSE
 
               wrapProgram $out/bin/pcloudrs \
-                --prefix PATH : ${lib.makeBinPath [ pkgs.fuse3 ]}
+                --prefix PATH : /run/wrappers/bin:${lib.makeBinPath [ pkgs.fuse3 ]}
               wrapProgram $out/bin/pcloudrs-tray \
                 --prefix PATH : $out/bin \
                 --prefix PATH : ${lib.makeBinPath [ pkgs.zenity pkgs.dbus ]}
