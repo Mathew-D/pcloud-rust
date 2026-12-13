@@ -18,12 +18,18 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
     let flags = Arc::new(Flags::default());
     let engine = Arc::new(Engine::new(cfg.clone(), db.clone(), flags.clone()));
     let status = engine.status();
+    let mount_point = if cfg.mount {
+        mount_point(cfg, &db)
+    } else {
+        None
+    };
 
     // RPC server.
     let rpc_state = Arc::new(RpcState {
         engine: engine.clone(),
         flags: flags.clone(),
         status: status.clone(),
+        mount_point: mount_point.clone(),
     });
     let rpc_task = tokio::spawn(async move { rpc::server::serve(rpc_state).await });
 
@@ -34,24 +40,22 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
     };
 
     // FUSE mount (if enabled).
-    let fuse_task = if cfg.mount {
-        match mount_point(cfg, &db) {
-            Some(mp) => {
-                info!("mounting FUSE at {}", mp.display());
-                let e = engine.clone();
-                let db2 = db.clone();
-                let opts = cfg.fuse_opts.clone();
-                Some(tokio::task::spawn_blocking(move || {
-                    crate::fs::mount(&mp, e, db2, opts)
-                }))
-            }
-            None => {
-                info!("no mount point configured; running headless");
-                None
-            }
+    let fuse_task = match mount_point {
+        Some(mp) => {
+            info!("mounting FUSE at {}", mp.display());
+            let e = engine.clone();
+            let db2 = db.clone();
+            let opts = cfg.fuse_opts.clone();
+            Some(tokio::task::spawn_blocking(move || {
+                crate::fs::mount(&mp, e, db2, opts)
+            }))
         }
-    } else {
-        None
+        None => {
+            if cfg.mount {
+                info!("no mount point configured; running headless");
+            }
+            None
+        }
     };
 
     // Wait for engine or rpc to exit. A FUSE mount failure is NOT fatal —
@@ -119,12 +123,7 @@ pub async fn status_command(cfg: &Config) -> anyhow::Result<()> {
     let db = open_db()?;
     let flags = Arc::new(Flags::default());
     let engine = Engine::new(cfg.clone(), db, flags);
-    let client = crate::sync::remote::ensure_client(
-        engine.client_slot(),
-        cfg,
-        engine.db(),
-    )
-    .await;
+    let client = crate::sync::remote::ensure_client(engine.client_slot(), cfg, engine.db()).await;
     match client {
         Ok(_) => println!("status: connected"),
         Err(e) => println!("status: error ({})", e),
@@ -140,7 +139,11 @@ fn open_db() -> anyhow::Result<Arc<Db>> {
 }
 
 /// `pcloudrs sync add <local> [remote]`.
-pub async fn sync_add(cfg: &Config, local: &std::path::Path, remote: Option<&str>) -> anyhow::Result<()> {
+pub async fn sync_add(
+    cfg: &Config,
+    local: &std::path::Path,
+    remote: Option<&str>,
+) -> anyhow::Result<()> {
     let spec = match remote {
         Some(r) => format!("{},{}", local.display(), r),
         None => local.display().to_string(),

@@ -2,6 +2,7 @@
 //! requests from `pcloudrs cmd`, `-k` mode, and the GUI.
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -17,6 +18,7 @@ pub struct RpcState {
     pub engine: Arc<Engine>,
     pub flags: Arc<Flags>,
     pub status: Arc<tokio::sync::RwLock<Status>>,
+    pub mount_point: Option<PathBuf>,
 }
 
 /// Bind and serve forever. Removes stale socket first.
@@ -67,9 +69,19 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
         "status" => {
             let st = *state.status.read().await;
             let pending = state.engine.pending_count();
+            let mounted = match state.mount_point.as_deref() {
+                Some(mount_point) => match is_mounted(mount_point) {
+                    Ok(mounted) => mounted,
+                    Err(error) => {
+                        return Reply::err(format!("cannot determine mount state: {error:#}"))
+                    }
+                },
+                None => false,
+            };
             Reply::ok(serde_json::json!({
                 "status": st.as_str(),
                 "pending": pending,
+                "mounted": mounted,
             }))
         }
         "pending" => Reply::ok(serde_json::json!(state.engine.pending_count())),
@@ -130,5 +142,66 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
             Reply::ok_msg("bye")
         }
         other => Reply::err(format!("unknown command: {}", other)),
+    }
+}
+
+fn is_mounted(mount_point: &Path) -> anyhow::Result<bool> {
+    use anyhow::Context;
+
+    let mount_point = std::fs::canonicalize(mount_point)
+        .with_context(|| format!("cannot resolve mount point {}", mount_point.display()))?;
+    let mount_info = std::fs::read_to_string("/proc/self/mountinfo")
+        .context("cannot read /proc/self/mountinfo")?;
+    Ok(mount_info_has_path(&mount_info, &mount_point))
+}
+
+fn mount_info_has_path(mount_info: &str, mount_point: &Path) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+
+    mount_info.lines().any(|line| {
+        let Some(encoded_path) = line.split_whitespace().nth(4) else {
+            return false;
+        };
+        let bytes = encoded_path.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'\\'
+                && index + 3 < bytes.len()
+                && bytes[index + 1..index + 4]
+                    .iter()
+                    .all(|digit| (b'0'..=b'7').contains(digit))
+            {
+                decoded.push(
+                    (bytes[index + 1] - b'0') * 64
+                        + (bytes[index + 2] - b'0') * 8
+                        + (bytes[index + 3] - b'0'),
+                );
+                index += 4;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        Path::new(&std::ffi::OsString::from_vec(decoded)) == mount_point
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_info_matches_exact_mountpoint_with_escaped_spaces() {
+        let mount_info =
+            "36 25 0:32 / /home/user/pcloud\\040drive rw,nosuid - fuse.pcloudrs pcloudrs rw\n";
+        assert!(mount_info_has_path(
+            mount_info,
+            Path::new("/home/user/pcloud drive")
+        ));
+        assert!(!mount_info_has_path(
+            mount_info,
+            Path::new("/home/user/pcloud")
+        ));
     }
 }

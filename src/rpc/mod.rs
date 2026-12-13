@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! → {"cmd":"status"}                    (one request per line)
-//! ← {"ok":true,"data":{"status":"connected","pending":0}}
+//! ← {"ok":true,"data":{"status":"connected","pending":0,"mounted":true}}
 //! ← {"ok":false,"error":"..."}
 //! ```
 //!

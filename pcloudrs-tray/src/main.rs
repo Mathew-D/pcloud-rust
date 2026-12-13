@@ -21,10 +21,11 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 struct TrayState {
-    /// e.g. "connected (3 pending)" or "daemon not running"
+    /// e.g. "connected (mounted, 3 pending)" or "daemon not running"
     status_text: String,
     /// raw status word for status()/coloring
     status_word: String,
+    mounted: bool,
 }
 
 impl Default for TrayState {
@@ -32,6 +33,7 @@ impl Default for TrayState {
         Self {
             status_text: "starting…".into(),
             status_word: "unknown".into(),
+            mounted: false,
         }
     }
 }
@@ -54,7 +56,11 @@ impl Tray for TrayState {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![cloud_icon()]
+        let connected = matches!(
+            self.status_word.as_str(),
+            "connected" | "loading" | "syncing" | "paused"
+        );
+        vec![cloud_icon(connected && self.mounted)]
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -177,7 +183,11 @@ fn zenity(args: &[&str]) -> Option<String> {
 
 /// Masked password prompt (`zenity --password`).
 fn zenity_password(text: &str) -> Option<String> {
-    zenity(&["--password", "--title=pcloudrs", &format!("--text={}", text)])
+    zenity(&[
+        "--password",
+        "--title=pcloudrs",
+        &format!("--text={}", text),
+    ])
 }
 
 /// 2FA code entry.
@@ -231,7 +241,10 @@ fn open_db() -> Option<Db> {
 
 fn stored_username() -> Option<String> {
     let db = open_db()?;
-    db.get_setting("username").ok().flatten().filter(|u| !u.is_empty())
+    db.get_setting("username")
+        .ok()
+        .flatten()
+        .filter(|u| !u.is_empty())
 }
 
 fn store_username(user: &str) {
@@ -274,7 +287,10 @@ fn sibling_program(exe: &std::path::Path, name: &str) -> Option<PathBuf> {
 
 /// Locate the pcloudrs binary: alongside this exe, repo-relative, cwd, then PATH.
 fn pcloudrs_path() -> PathBuf {
-    if let Some(p) = std::env::current_exe().ok().and_then(|exe| sibling_program(&exe, "pcloudrs")) {
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| sibling_program(&exe, "pcloudrs"))
+    {
         return p;
     }
     if let Some(p) = find_in_repo_targets("pcloudrs") {
@@ -354,7 +370,7 @@ fn ensure_daemon(last_spawn: &mut Instant, next_login_prompt: &mut Instant) -> b
     let bin = pcloudrs_path();
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("-d"); // daemonize
-    // Settings saved by the config GUI (~/.config/pcloudrs/config.json).
+                   // Settings saved by the config GUI (~/.config/pcloudrs/config.json).
     let config = pcloudrs::config::PCloudConfig::load();
     config.apply_to_command(&mut cmd);
     cmd.stdin(std::process::Stdio::null())
@@ -379,7 +395,11 @@ fn submit_password(rt: &tokio::runtime::Runtime, pass: &str) {
             return;
         }
     };
-    let command = if config.save_password { "authsave" } else { "auth" };
+    let command = if config.save_password {
+        "authsave"
+    } else {
+        "auth"
+    };
     if let Err(error) = rt.block_on(pcloudrs::rpc::client::call(command, Some(pass))) {
         eprintln!("pcloudrs-tray: sign-in: {error:#}");
     }
@@ -407,7 +427,7 @@ fn tfa_prompt_loop(rt: &tokio::runtime::Runtime, max: u32) {
 // status poller
 // ---------------------------------------------------------------------
 
-fn status_loop(tx: mpsc::Sender<(String, String)>) {
+fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -425,7 +445,7 @@ fn status_loop(tx: mpsc::Sender<(String, String)>) {
 
         if !pcloudrs::rpc::client::daemon_running() {
             ensure_daemon(&mut last_spawn, &mut next_login_prompt);
-            let _ = tx.send(("starting".into(), "starting daemon…".into()));
+            let _ = tx.send(("starting".into(), "starting daemon…".into(), false));
             prev_word.clear();
             auth_prompted = false;
             std::thread::sleep(Duration::from_secs(2));
@@ -436,10 +456,15 @@ fn status_loop(tx: mpsc::Sender<(String, String)>) {
             Ok(v) => {
                 let word = v["status"].as_str().unwrap_or("unknown").to_string();
                 let pending = v["pending"].as_u64().unwrap_or(0);
-                let text = format!("{} ({} pending)", word, pending);
-                (word, text)
+                let mounted = v["mounted"].as_bool().unwrap_or(false);
+                let text = format_status_text(&word, pending, mounted);
+                (word, text, mounted)
             }
-            Err(_) => ("error".into(), "daemon unreachable".into()),
+            Err(error) => (
+                "unknown".into(),
+                format!("status unavailable: {error:#}"),
+                false,
+            ),
         };
 
         // React to auth-state transitions.
@@ -461,12 +486,17 @@ fn status_loop(tx: mpsc::Sender<(String, String)>) {
     }
 }
 
+fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
+    let mount_text = if mounted { "mounted" } else { "not mounted" };
+    format!("{} ({}, {} pending)", word, mount_text, pending)
+}
+
 // ---------------------------------------------------------------------
 // tray icon
 // ---------------------------------------------------------------------
 
 /// 22x22 ARGB cloud glyph, generated — no icon-theme dependency.
-fn cloud_icon() -> Icon {
+fn cloud_icon(connected_and_mounted: bool) -> Icon {
     const W: usize = 22;
     const H: usize = 22;
     let circles = [
@@ -484,11 +514,23 @@ fn cloud_icon() -> Icon {
                 let dy = fy - cy;
                 dx * dx + dy * dy <= r * r
             });
-            let (a, r, g, b) = if inside { (255, 30, 130, 210) } else { (0, 0, 0, 0) };
+            let (a, r, g, b) = if inside {
+                if connected_and_mounted {
+                    (255, 30, 130, 210)
+                } else {
+                    (255, 145, 145, 145)
+                }
+            } else {
+                (0, 0, 0, 0)
+            };
             data.extend_from_slice(&[a, r, g, b]); // ARGB, network byte order
         }
     }
-    Icon { width: W as i32, height: H as i32, data }
+    Icon {
+        width: W as i32,
+        height: H as i32,
+        data,
+    }
 }
 
 /// `--daemon`/`-d`: double-fork + setsid so `nix run . -- --daemon` (or an
@@ -520,13 +562,14 @@ fn main() {
     let tray = TrayState::default();
     let handle = tray.spawn().expect("failed to register tray icon");
 
-    let (tx, rx) = mpsc::channel::<(String, String)>();
+    let (tx, rx) = mpsc::channel::<(String, String, bool)>();
     std::thread::spawn(move || status_loop(tx));
 
-    while let Ok((word, text)) = rx.recv() {
+    while let Ok((word, text, mounted)) = rx.recv() {
         handle.update(|t: &mut TrayState| {
             t.status_word = word.clone();
             t.status_text = text.clone();
+            t.mounted = mounted;
         });
     }
 }
@@ -544,6 +587,32 @@ mod tests {
             Some(("user@example.com".into(), " pass|word ".into()))
         );
         assert!(parse_zenity_login("user\n\n").is_none());
+    }
+
+    #[test]
+    fn tray_status_reports_mount_state_and_icons_distinguish_unhealthy_state() {
+        assert_eq!(
+            format_status_text("connected", 3, true),
+            "connected (mounted, 3 pending)"
+        );
+        assert_eq!(
+            format_status_text("connected", 0, false),
+            "connected (not mounted, 0 pending)"
+        );
+
+        let icon = |status_word: &str, mounted| {
+            TrayState {
+                status_word: status_word.into(),
+                mounted,
+                ..Default::default()
+            }
+            .icon_pixmap()[0]
+                .data
+                .clone()
+        };
+        let connected_and_mounted = icon("connected", true);
+        assert_ne!(connected_and_mounted, icon("connected", false));
+        assert_ne!(connected_and_mounted, icon("error", true));
     }
 
     #[test]
@@ -574,7 +643,10 @@ mod tests {
             }
             commands
         });
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let mut config = pcloudrs::config::PCloudConfig::default();
         config.save().unwrap();
         submit_password(&rt, "test-password");
