@@ -1,0 +1,10 @@
+/target
+pcloudrs-gui/target
+pcloudrs
+*.o
+*.so
+result
+.direnv
+.kiro
+.claude
+pcloudrs-tray/target

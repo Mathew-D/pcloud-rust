@@ -1,0 +1,594 @@
+//! pcloudrs-tray — launcher + system-tray frontend for pcloudrs.
+//!
+//! On start it makes sure the daemon is running (spawning `pcloudrs -d`
+//! if needed), shows live status via the RPC socket, prompts for
+//! credentials/2FA through zenity when auth requires it, and restarts
+//! the daemon if it dies. "Quit Tray" finalizes the daemon (unmounting
+//! the FUSE filesystem) before exiting.
+//!
+//! No GUI toolkit is linked — the binary is tiny and idles at ~0 CPU.
+
+use ksni::blocking::TrayMethods;
+use ksni::menu::*;
+use ksni::{Icon, Status, ToolTip, Tray};
+use pcloudrs::db::Db;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+struct TrayState {
+    /// e.g. "connected (3 pending)" or "daemon not running"
+    status_text: String,
+    /// raw status word for status()/coloring
+    status_word: String,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self {
+            status_text: "starting…".into(),
+            status_word: "unknown".into(),
+        }
+    }
+}
+
+impl Tray for TrayState {
+    fn id(&self) -> String {
+        "pcloudrs".into()
+    }
+
+    fn title(&self) -> String {
+        "pcloudrs".into()
+    }
+
+    fn status(&self) -> Status {
+        match self.status_word.as_str() {
+            "connected" | "loading" | "syncing" => Status::Active,
+            "2fa-required" | "error" | "authenticating" => Status::NeedsAttention,
+            _ => Status::Passive,
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        vec![cloud_icon()]
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: "pcloudrs".into(),
+            description: self.status_text.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        vec![
+            StandardItem {
+                label: self.status_text.clone(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Pause Sync".into(),
+                activate: Box::new(|_| spawn_rpc("sync_pause", None)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Resume Sync".into(),
+                activate: Box::new(|_| spawn_rpc("sync_resume", None)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Sign In…".into(),
+                activate: Box::new(|_| {
+                    std::thread::spawn(|| {
+                        // Always collect username+password — covers first
+                        // run, expired tokens, and account switching. If
+                        // the account has 2FA the daemon flips to
+                        // "2fa-required" and the poller prompts for the
+                        // code automatically.
+                        let Some((user, pass)) = zenity_login() else {
+                            return;
+                        };
+                        store_username(&user);
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        submit_password(&rt, &pass);
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Settings…".into(),
+                activate: Box::new(|_| open_config_gui()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit (stops daemon)".into(),
+                activate: Box::new(|_| quit()),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+/// Fire an RPC call on a helper thread (menu callbacks are sync).
+fn spawn_rpc(cmd: &'static str, args: Option<&'static str>) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(pcloudrs::rpc::client::call(cmd, args));
+    });
+}
+
+/// Graceful shutdown: tell the daemon to finalize (unmount + exit),
+/// then leave. The daemon keeps no state we need afterwards.
+fn quit() {
+    QUITTING.store(true, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(pcloudrs::rpc::client::call("finalize", None));
+        std::thread::sleep(Duration::from_millis(800));
+        std::process::exit(0);
+    });
+}
+
+// ---------------------------------------------------------------------
+// zenity prompts
+// ---------------------------------------------------------------------
+
+/// Run a zenity command; returns trimmed stdout on success (exit 0).
+fn zenity(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("zenity")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    } else {
+        None
+    }
+}
+
+/// Masked password prompt (`zenity --password`).
+fn zenity_password(text: &str) -> Option<String> {
+    zenity(&["--password", "--title=pcloudrs", &format!("--text={}", text)])
+}
+
+/// 2FA code entry.
+fn zenity_tfa() -> Option<String> {
+    zenity(&[
+        "--entry",
+        "--title=pcloudrs",
+        "--text=Enter the 2FA code from your authenticator app:",
+    ])
+}
+
+/// First-run sign-in: username + password via zenity forms.
+/// Returns (username, password).
+fn zenity_login() -> Option<(String, String)> {
+    let out = std::process::Command::new("zenity")
+        .args([
+            "--forms",
+            "--title=pcloudrs Sign In",
+            "--text=Enter your pCloud credentials",
+            "--add-entry=Username or email",
+            "--add-password=Password",
+            "--separator=\n",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_zenity_login(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_zenity_login(text: &str) -> Option<(String, String)> {
+    let (user, pass) = text.split_once('\n')?;
+    let user = user.trim().to_string();
+    let pass = pass.strip_suffix('\n').unwrap_or(pass).to_string();
+    if user.is_empty() || pass.is_empty() {
+        return None;
+    }
+    Some((user, pass))
+}
+
+// ---------------------------------------------------------------------
+// daemon lifecycle
+// ---------------------------------------------------------------------
+
+fn open_db() -> Option<Db> {
+    let path = pcloudrs::paths::db_path()?;
+    Db::open(&path).ok()
+}
+
+fn stored_username() -> Option<String> {
+    let db = open_db()?;
+    db.get_setting("username").ok().flatten().filter(|u| !u.is_empty())
+}
+
+fn store_username(user: &str) {
+    if let Some(db) = open_db() {
+        let _ = db.set_setting("username", user);
+    }
+}
+
+/// Search ancestor dirs of this executable for `<dir>/target/<profile>/<name>`,
+/// covering both the workspace layout (<repo>/target/…) and the old
+/// per-crate layout (<repo>/<crate>/target/…).
+fn find_in_repo_targets(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    for dir in exe.ancestors().skip(1).take(6) {
+        for profile in ["release", "debug"] {
+            let p = dir.join("target").join(profile).join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    // Per-crate target dirs from before the workspace conversion.
+    for dir in exe.ancestors().skip(1).take(6) {
+        for sub in ["pcloudrs-gui", "pcloudrs-tray", "."] {
+            for profile in ["release", "debug"] {
+                let p = dir.join(sub).join("target").join(profile).join(name);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sibling_program(exe: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let path = exe.parent()?.join(name);
+    path.is_file().then_some(path)
+}
+
+/// Locate the pcloudrs binary: alongside this exe, repo-relative, cwd, then PATH.
+fn pcloudrs_path() -> PathBuf {
+    if let Some(p) = std::env::current_exe().ok().and_then(|exe| sibling_program(&exe, "pcloudrs")) {
+        return p;
+    }
+    if let Some(p) = find_in_repo_targets("pcloudrs") {
+        return p;
+    }
+    for c in ["./target/release/pcloudrs", "./target/debug/pcloudrs"] {
+        let p = PathBuf::from(c);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("pcloudrs") // last resort: hope it's on PATH
+}
+
+/// Launch the configuration window without blocking the tray.
+fn open_config_gui() {
+    std::thread::spawn(|| {
+        let sibling = std::env::current_exe()
+            .ok()
+            .and_then(|exe| sibling_program(&exe, "pcloudrs-gui"));
+        let program = sibling
+            .or_else(|| find_in_repo_targets("pcloudrs-gui"))
+            .unwrap_or_else(|| PathBuf::from("pcloudrs-gui"));
+        let result = std::process::Command::new(&program)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| child.wait());
+        let error = match result {
+            Ok(status) if status.success() => return,
+            Ok(status) => format!("Settings exited with {status}"),
+            Err(error) => format!("Could not open settings: {error}"),
+        };
+        let message = format!("{error} ({})", program.display());
+        eprintln!("{message}");
+        if let Err(error) = std::process::Command::new("zenity")
+            .args(["--error", "--title=pcloudrs", &format!("--text={message}")])
+            .status()
+        {
+            eprintln!("Could not show settings error: {error}");
+        }
+    });
+}
+
+/// Make sure the daemon is running. Prompts for credentials via zenity
+/// on first run. Returns true if a spawn was attempted.
+fn ensure_daemon(last_spawn: &mut Instant, next_login_prompt: &mut Instant) -> bool {
+    if pcloudrs::rpc::client::daemon_running() {
+        return false;
+    }
+    if last_spawn.elapsed() < Duration::from_secs(15) {
+        return false; // give a recent spawn time to bind its socket
+    }
+
+    // Need a username before the daemon can authenticate. It's persisted
+    // in data.db after the first successful login.
+    let mut password: Option<String> = None;
+    if stored_username().is_none() {
+        if Instant::now() < *next_login_prompt {
+            return true; // user cancelled recently — back off
+        }
+        match zenity_login() {
+            Some((user, pass)) => {
+                store_username(&user);
+                password = Some(pass);
+            }
+            None => {
+                // User cancelled — open the config GUI as a fallback and
+                // don't re-prompt for a while.
+                open_config_gui();
+                *last_spawn = Instant::now();
+                *next_login_prompt = Instant::now() + Duration::from_secs(120);
+                return true;
+            }
+        }
+    }
+
+    let bin = pcloudrs_path();
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("-d"); // daemonize
+    // Settings saved by the config GUI (~/.config/pcloudrs/config.json).
+    let config = pcloudrs::config::PCloudConfig::load();
+    config.apply_to_command(&mut cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(p) = &password {
+        cmd.env("PCLOUD_ACCOUNT_PASSWORD", p);
+    }
+    match cmd.spawn() {
+        Ok(_) => *last_spawn = Instant::now(),
+        Err(e) => eprintln!("pcloudrs-tray: failed to spawn {}: {}", bin.display(), e),
+    }
+    true
+}
+
+/// Submit a password collected from zenity to the running daemon.
+fn submit_password(rt: &tokio::runtime::Runtime, pass: &str) {
+    let config = match pcloudrs::config::PCloudConfig::try_load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("pcloudrs-tray: cannot load settings for sign-in: {error:#}");
+            return;
+        }
+    };
+    let command = if config.save_password { "authsave" } else { "auth" };
+    if let Err(error) = rt.block_on(pcloudrs::rpc::client::call(command, Some(pass))) {
+        eprintln!("pcloudrs-tray: sign-in: {error:#}");
+    }
+}
+
+/// Prompt for a 2FA code and submit it; retries while the daemon is
+/// still in 2fa-required (up to `max` attempts).
+fn tfa_prompt_loop(rt: &tokio::runtime::Runtime, max: u32) {
+    for _ in 0..max {
+        let Some(code) = zenity_tfa() else { return }; // cancelled
+        let _ = rt.block_on(pcloudrs::rpc::client::call("tfa", Some(&code)));
+        std::thread::sleep(Duration::from_secs(2));
+        // Did it take?
+        if let Ok(v) = rt.block_on(pcloudrs::rpc::client::call("status", None)) {
+            if v["status"].as_str() != Some("2fa-required") {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// status poller
+// ---------------------------------------------------------------------
+
+fn status_loop(tx: mpsc::Sender<(String, String)>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut last_spawn = Instant::now() - Duration::from_secs(60);
+    let mut next_login_prompt = Instant::now() - Duration::from_secs(60);
+    let mut prev_word = String::new();
+    let mut auth_prompted = false; // one password prompt per daemon run
+
+    loop {
+        if QUITTING.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
+        if !pcloudrs::rpc::client::daemon_running() {
+            ensure_daemon(&mut last_spawn, &mut next_login_prompt);
+            let _ = tx.send(("starting".into(), "starting daemon…".into()));
+            prev_word.clear();
+            auth_prompted = false;
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        let update = match rt.block_on(pcloudrs::rpc::client::call("status", None)) {
+            Ok(v) => {
+                let word = v["status"].as_str().unwrap_or("unknown").to_string();
+                let pending = v["pending"].as_u64().unwrap_or(0);
+                let text = format!("{} ({} pending)", word, pending);
+                (word, text)
+            }
+            Err(_) => ("error".into(), "daemon unreachable".into()),
+        };
+
+        // React to auth-state transitions.
+        if update.0 == "2fa-required" && prev_word != "2fa-required" {
+            tfa_prompt_loop(&rt, 3);
+        } else if update.0 == "error" && prev_word != "error" && !auth_prompted {
+            // Likely a rejected stored token/password — offer re-auth once.
+            auth_prompted = true;
+            if let Some(pass) = zenity_password("pcloudrs — sign in again") {
+                submit_password(&rt, &pass);
+            }
+        }
+        prev_word = update.0.clone();
+
+        if tx.send(update).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+// ---------------------------------------------------------------------
+// tray icon
+// ---------------------------------------------------------------------
+
+/// 22x22 ARGB cloud glyph, generated — no icon-theme dependency.
+fn cloud_icon() -> Icon {
+    const W: usize = 22;
+    const H: usize = 22;
+    let circles = [
+        (7.0f32, 13.0f32, 4.6f32),
+        (11.5, 10.5, 5.2),
+        (15.5, 13.5, 4.2),
+        (11.0, 15.5, 5.4),
+    ];
+    let mut data = Vec::with_capacity(W * H * 4);
+    for y in 0..H {
+        for x in 0..W {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let inside = circles.iter().any(|(cx, cy, r)| {
+                let dx = fx - cx;
+                let dy = fy - cy;
+                dx * dx + dy * dy <= r * r
+            });
+            let (a, r, g, b) = if inside { (255, 30, 130, 210) } else { (0, 0, 0, 0) };
+            data.extend_from_slice(&[a, r, g, b]); // ARGB, network byte order
+        }
+    }
+    Icon { width: W as i32, height: H as i32, data }
+}
+
+/// `--daemon`/`-d`: double-fork + setsid so `nix run . -- --daemon` (or an
+/// autostart entry) returns immediately while the tray keeps running.
+fn maybe_daemonize() {
+    let daemon = std::env::args().any(|a| a == "--daemon" || a == "-d");
+    if !daemon {
+        return;
+    }
+    unsafe {
+        if libc::fork() > 0 {
+            std::process::exit(0);
+        }
+        libc::setsid();
+        if libc::fork() > 0 {
+            std::process::exit(0);
+        }
+        let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if fd >= 0 {
+            libc::dup2(fd, 0);
+            libc::dup2(fd, 1);
+            libc::dup2(fd, 2);
+        }
+    }
+}
+
+fn main() {
+    maybe_daemonize();
+    let tray = TrayState::default();
+    let handle = tray.spawn().expect("failed to register tray icon");
+
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    std::thread::spawn(move || status_loop(tx));
+
+    while let Ok((word, text)) = rx.recv() {
+        handle.update(|t: &mut TrayState| {
+            t.status_word = word.clone();
+            t.status_text = text.clone();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn login_form_parses_credentials_without_trimming_password() {
+        assert_eq!(
+            parse_zenity_login(" user@example.com \n pass|word \n"),
+            Some(("user@example.com".into(), " pass|word ".into()))
+        );
+        assert!(parse_zenity_login("user\n\n").is_none());
+    }
+
+    #[test]
+    fn sign_in_respects_save_setting_and_finds_sibling() {
+        let dir = std::env::temp_dir().join(format!("pcloudrs-tray-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::env::set_var("HOME", &dir);
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        let daemon = dir.join("pcloudrs");
+        std::fs::write(&daemon, "").unwrap();
+        assert_eq!(
+            sibling_program(&dir.join("pcloudrs-tray"), "pcloudrs"),
+            Some(daemon.clone())
+        );
+        assert!(sibling_program(&dir.join("pcloudrs-tray"), "missing").is_none());
+
+        let socket = pcloudrs::paths::rpc_sock_path().unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut commands = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: pcloudrs::rpc::Request = serde_json::from_str(&line).unwrap();
+                commands.push(request.cmd);
+                stream.write_all(b"{\"ok\":true}\n").unwrap();
+            }
+            commands
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut config = pcloudrs::config::PCloudConfig::default();
+        config.save().unwrap();
+        submit_password(&rt, "test-password");
+        config.save_password = true;
+        config.save().unwrap();
+        submit_password(&rt, "test-password");
+        assert_eq!(server.join().unwrap(), ["auth", "authsave"]);
+
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(dir.join(".pcloud")).unwrap();
+        std::fs::remove_file(dir.join("config/pcloudrs/config.json")).unwrap();
+        std::fs::remove_dir(dir.join("config/pcloudrs")).unwrap();
+        std::fs::remove_dir(dir.join("config")).unwrap();
+        std::fs::remove_file(daemon).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

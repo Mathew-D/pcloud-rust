@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=pCloud Rust
+Comment=Sync files with pCloud
+Exec=pcloudrs-tray
+Icon=pcloudrs
+Terminal=false
+Categories=Network;FileTransfer;

@@ -1,0 +1,37 @@
+[package]
+name = "pcloudrs"
+version = "0.1.0"
+edition = "2021"
+description = "pCloud console client - Rust reimplementation of the pcloudrs backend"
+license = "BSD-3-Clause"
+
+[[bin]]
+name = "pcloudrs"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive", "env"] }
+sha1 = "0.10"
+hex = "0.4"
+libc = "0.2"
+anyhow = "1"
+tracing = "0.1"
+futures-util = "0.3"
+fuser = { version = "0.14", default-features = false }
+tokio-rustls = "0.26"
+rustls = "0.23"
+webpki-roots = "1"
+rpassword = "7.5.5"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+
+[workspace]
+members = ["pcloudrs-gui", "pcloudrs-tray"]
