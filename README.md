@@ -25,6 +25,11 @@ file manager (requires `xdg-open`); the option is available while mounted.
 Disabling **Save password** prevents future password saves but does not remove
 a password already stored in the database.
 
+File-manager copies that use a temporary staging folder are supported.
+pCloud does not provide an atomic no-overwrite file rename, so publishing such
+copies uses a server-side copy followed by deletion of the staging file.
+Other clients may briefly see both files, and a failure may leave a duplicate.
+
 ## Build
 
 ### Cargo
@@ -85,10 +90,13 @@ as-is.
 
 ## Tests
 
-48 tests: binapi codec round-trips, fs internals, a mock JSON-API server
+Tests cover binapi codec round-trips, fs internals, a mock JSON-API server
 covering auth/diff/listfolder/upload/mutations, SQLite remote-index
 stress, concurrency/large-payload stress, and `#[ignore]`d live pCloud
 smoke tests that read the token from `data.db`.
+
+The isolated staged-copy FUSE test uses a mock API and requires permission to
+mount FUSE: `cargo test --test fuse_copy -- --ignored`.
 
 ## License
 

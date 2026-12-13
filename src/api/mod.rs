@@ -351,12 +351,39 @@ impl Client {
         mtime: Option<i64>,
         ctime: Option<i64>,
     ) -> Result<Metadata> {
+        self.upload_file_inner(folderid, name, data, mtime, ctime, false).await
+    }
+
+    /// Upload without overwriting an existing file; the returned name may differ.
+    pub async fn upload_file_no_overwrite(
+        &self,
+        folderid: u64,
+        name: &str,
+        data: Vec<u8>,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+    ) -> Result<Metadata> {
+        self.upload_file_inner(folderid, name, data, mtime, ctime, true).await
+    }
+
+    async fn upload_file_inner(
+        &self,
+        folderid: u64,
+        name: &str,
+        data: Vec<u8>,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+        no_overwrite: bool,
+    ) -> Result<Metadata> {
         let mut params: Vec<(&str, String)> = vec![
             ("timeformat", "timestamp".into()),
             ("folderid", folderid.to_string()),
             ("filename", name.to_string()),
             ("nopartial", "1".into()),
         ];
+        if no_overwrite {
+            params.push(("renameifexists", "1".into()));
+        }
         if let Some(m) = mtime {
             params.push(("mtime", m.to_string()));
             if let Some(c) = ctime {
@@ -520,7 +547,7 @@ impl Client {
         let mut params = vec![
             ("timeformat", "timestamp".to_string()),
             ("folderid", folderid.to_string()),
-            ("name", name.to_string()),
+            ("toname", name.to_string()),
         ];
         if let Some(t) = tofolderid {
             params.push(("tofolderid", t.to_string()));
@@ -570,7 +597,7 @@ impl Client {
         let mut params = vec![
             ("timeformat", "timestamp".to_string()),
             ("fileid", fileid.to_string()),
-            ("name", name.to_string()),
+            ("toname", name.to_string()),
         ];
         if let Some(t) = tofolderid {
             params.push(("tofolderid", t.to_string()));
@@ -606,6 +633,31 @@ impl Client {
             params.push(("name", n.to_string()));
         }
         let r = self.call_ok("copyfile", &params).await?;
+        serde_json::from_value(r.fields["metadata"].clone()).map_err(ApiError::Decode)
+    }
+
+    /// Copy a file without replacing an existing destination.
+    pub async fn copy_file_no_overwrite(
+        &self,
+        fileid: u64,
+        tofolderid: u64,
+        name: &str,
+        mtime: i64,
+    ) -> Result<Metadata> {
+        let r = self
+            .call_ok(
+                "copyfile",
+                &[
+                    ("timeformat", "timestamp".into()),
+                    ("fileid", fileid.to_string()),
+                    ("tofolderid", tofolderid.to_string()),
+                    ("toname", name.to_string()),
+                    ("noover", "1".into()),
+                    ("mtime", mtime.to_string()),
+                    ("ctime", mtime.to_string()),
+                ],
+            )
+            .await?;
         serde_json::from_value(r.fields["metadata"].clone()).map_err(ApiError::Decode)
     }
 

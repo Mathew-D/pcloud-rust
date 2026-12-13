@@ -5,10 +5,11 @@
 //!   remote files download on first read-open; writes go to a temp file and
 //!   upload on flush/release.
 //! - Inode space: bit63 = remote file, bit62 = remote folder,
-//!   bit61 = local file, bit60 = local dir; low bits = remote id or counter.
+//!   bit61 = local file; low bits = remote id or counter.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +34,6 @@ const ROOT_INO: u64 = 1;
 const FILE_BIT: u64 = 1 << 63;
 const FOLDER_BIT: u64 = 1 << 62;
 const LOCAL_FILE_BIT: u64 = 1 << 61;
-const LOCAL_DIR_BIT: u64 = 1 << 60;
 const LOCAL_INO_BASE: u64 = 1 << 40;
 
 fn file_ino(fileid: u64) -> u64 {
@@ -45,11 +45,8 @@ fn folder_ino(folderid: u64) -> u64 {
 fn local_file_ino(n: u64) -> u64 {
     LOCAL_FILE_BIT | LOCAL_INO_BASE | n
 }
-fn local_dir_ino(n: u64) -> u64 {
-    LOCAL_DIR_BIT | LOCAL_INO_BASE | n
-}
 fn ino_is_dir(ino: u64) -> bool {
-    ino == ROOT_INO || ino & (FOLDER_BIT | LOCAL_DIR_BIT) != 0
+    ino == ROOT_INO || ino & FOLDER_BIT != 0
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +55,6 @@ enum InoKind {
     Folder(u64),
     File(u64),
     LocalFile,
-    LocalDir,
 }
 
 /// Unsynced local object awaiting upload.
@@ -70,16 +66,13 @@ enum LocalObj {
         size: u64,
         mtime: i64,
     },
-    NewDir {
-        parent_folderid: u64,
-        name: String,
-    },
 }
 
 struct Handle {
     path: PathBuf,
     remote_fileid: Option<u64>,
     dirty: bool,
+    upload_error: Option<String>,
 }
 
 pub struct PcloudFs {
@@ -87,6 +80,7 @@ pub struct PcloudFs {
     db: Arc<Db>,
     cache_root: PathBuf,
     ino_map: Mutex<HashMap<u64, InoKind>>,
+    file_inodes: Mutex<HashMap<u64, u64>>,
     local_objs: Mutex<HashMap<u64, LocalObj>>,
     local_children: Mutex<HashMap<u64, Vec<(u64, String, bool)>>>,
     handles: Mutex<HashMap<u64, Handle>>,
@@ -99,6 +93,10 @@ impl PcloudFs {
         let cache_root = crate::paths::cache_dir()
             .map(|d| d.join("fs"))
             .unwrap_or_else(|| PathBuf::from("/tmp/pcloudrs-cache"));
+        Self::with_cache_root(engine, db, cache_root)
+    }
+
+    fn with_cache_root(engine: Arc<Engine>, db: Arc<Db>, cache_root: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(cache_root.join("files"));
         let _ = std::fs::create_dir_all(cache_root.join("tmp"));
         let mut ino_map = HashMap::new();
@@ -108,6 +106,7 @@ impl PcloudFs {
             db,
             cache_root,
             ino_map: Mutex::new(ino_map),
+            file_inodes: Mutex::new(HashMap::new()),
             local_objs: Mutex::new(HashMap::new()),
             local_children: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
@@ -122,6 +121,83 @@ impl PcloudFs {
 
     fn remember(&self, ino: u64, kind: InoKind) {
         self.ino_map.lock().unwrap().insert(ino, kind);
+    }
+
+    fn remote_file_ino(&self, fid: u64) -> u64 {
+        self.file_inodes
+            .lock()
+            .unwrap()
+            .get(&fid)
+            .copied()
+            .unwrap_or_else(|| file_ino(fid))
+    }
+
+    fn client(&self) -> anyhow::Result<crate::api::Client> {
+        self.engine
+            .client_slot()
+            .try_read()
+            .map_err(|e| anyhow::anyhow!("API client unavailable: {e}"))?
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("not authenticated"))
+    }
+
+    fn run_remote<F: Future>(&self, future: F) -> anyhow::Result<F::Output> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(rt.block_on(future))
+    }
+
+    fn create_remote_folder(&self, parent: u64, name: &str) -> anyhow::Result<u64> {
+        let client = self.client()?;
+        let md = self.run_remote(client.create_folder(parent, name))??;
+        let fid = md
+            .folder_id()
+            .ok_or_else(|| anyhow::anyhow!("create folder response missing folder id"))?;
+        crate::sync::remote::upsert_metadata(&self.db, &md)?;
+        Ok(fid)
+    }
+
+    fn rename_remote(
+        &self,
+        kind: InoKind,
+        name: &str,
+        parent: u64,
+        no_replace: bool,
+    ) -> anyhow::Result<()> {
+        let client = self.client()?;
+        let md = match kind {
+            InoKind::File(fid) if no_replace => {
+                let (_, _, _, mtime) = self
+                    .file_row(fid)
+                    .ok_or_else(|| anyhow::anyhow!("source file {fid} is missing from the index"))?;
+                let md =
+                    self.run_remote(client.copy_file_no_overwrite(fid, parent, name, mtime))??;
+                let new_fid = md
+                    .file_id()
+                    .ok_or_else(|| anyhow::anyhow!("copy response missing file id"))?;
+                crate::sync::remote::upsert_metadata(&self.db, &md)?;
+                let old_cache = self.cache_path_for(fid);
+                if old_cache.exists() {
+                    std::fs::copy(&old_cache, self.cache_path_for(new_fid))?;
+                }
+                if let Err(e) = self.run_remote(client.delete_file(fid))? {
+                    anyhow::bail!(
+                        "destination copied, but source file {fid} could not be removed: {e}"
+                    );
+                }
+                self.db.execute("DELETE FROM file WHERE id=?1", &[&fid])?;
+                self.promote_local(&old_cache, Some(fid), new_fid);
+                return Ok(());
+            }
+            InoKind::File(fid) => self.run_remote(client.rename_file(fid, name, Some(parent)))??,
+            InoKind::Folder(fid) => {
+                self.run_remote(client.rename_folder(fid, name, Some(parent)))??
+            }
+            _ => anyhow::bail!("cannot rename non-remote inode"),
+        };
+        crate::sync::remote::upsert_metadata(&self.db, &md)?;
+        Ok(())
     }
 
     fn cache_path_for(&self, fileid: u64) -> PathBuf {
@@ -227,17 +303,12 @@ impl PcloudFs {
                 attr.blocks = 8;
             }
             InoKind::File(fid) => {
-                if let Some((_, _, size, mt)) = self.file_row(fid) {
-                    attr.size = size.max(0) as u64;
-                    attr.blocks = attr.size.div_ceil(512);
-                    attr.mtime = ts(mt);
-                    attr.atime = attr.mtime;
-                    attr.ctime = attr.mtime;
-                }
-            }
-            InoKind::LocalDir => {
-                attr.size = 4096;
-                attr.blocks = 8;
+                let (_, _, size, mt) = self.file_row(fid)?;
+                attr.size = size.max(0) as u64;
+                attr.blocks = attr.size.div_ceil(512);
+                attr.mtime = ts(mt);
+                attr.atime = attr.mtime;
+                attr.ctime = attr.mtime;
             }
             InoKind::LocalFile => {
                 if let Some(LocalObj::NewFile { size, mtime, .. }) =
@@ -286,7 +357,7 @@ impl PcloudFs {
             return Some(ino);
         }
         if let Some(fid) = self.child_id(parent_fid, &name_str, false) {
-            let ino = file_ino(fid);
+            let ino = self.remote_file_ino(fid);
             self.remember(ino, InoKind::File(fid));
             return Some(ino);
         }
@@ -305,7 +376,7 @@ impl PcloudFs {
                 let (parent, _, _, _) = self.file_row(fid)?;
                 Some(if parent == 0 { ROOT_INO } else { folder_ino(parent) })
             }
-            InoKind::LocalDir | InoKind::LocalFile => {
+            InoKind::LocalFile => {
                 let locals = self.local_children.lock().unwrap();
                 for (pino, kids) in locals.iter() {
                     if kids.iter().any(|(i, _, _)| *i == ino) {
@@ -354,7 +425,7 @@ impl PcloudFs {
     }
 
     /// Run an async upload on a private current-thread runtime.
-    fn upload_blocking(&self, path: &Path, remote_fileid: Option<u64>) {
+    fn upload_blocking(&self, path: &Path, remote_fileid: Option<u64>) -> anyhow::Result<()> {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -362,73 +433,48 @@ impl PcloudFs {
             Ok(rt) => rt,
             Err(e) => {
                 warn!("upload runtime: {}", e);
-                return;
+                return Err(e.into());
             }
         };
-        rt.block_on(self.upload_cache(path, remote_fileid));
+        rt.block_on(self.upload_cache(path, remote_fileid))
     }
 
     /// Upload `path` to pCloud and update the DB.
-    async fn upload_cache(&self, path: &Path, remote_fileid: Option<u64>) {
+    async fn upload_cache(&self, path: &Path, remote_fileid: Option<u64>) -> anyhow::Result<()> {
         // Resolve target folder + name.
         let (parent_fid, name) = if let Some(fid) = remote_fileid {
             match self.file_row(fid) {
                 Some((p, n, _, _)) => (p, n),
-                None => return,
+                None => anyhow::bail!("remote file {fid} is missing from the index"),
             }
         } else {
             let mut found = None;
             {
                 let objs = self.local_objs.lock().unwrap();
                 for obj in objs.values() {
-                    if let LocalObj::NewFile {
+                    let LocalObj::NewFile {
                         cache,
                         parent_folderid,
                         name,
                         ..
-                    } = obj
-                    {
-                        if cache == path {
-                            found = Some((*parent_folderid, name.clone()));
-                            break;
-                        }
+                    } = obj;
+                    if cache == path {
+                        found = Some((*parent_folderid, name.clone()));
+                        break;
                     }
                 }
             }
             match found {
                 Some(v) => v,
-                None => return,
+                None => anyhow::bail!("local upload is missing from the index"),
             }
         };
-        let data = match std::fs::read(path) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("upload read {}: {}", path.display(), e);
-                return;
-            }
-        };
+        let data = std::fs::read(path)?;
         let mtime = std::fs::metadata(path).ok().and_then(|m| {
             use std::os::unix::fs::MetadataExt;
             Some(m.mtime())
         });
-        let client = match self
-            .engine
-            .client_slot()
-            .try_read()
-            .ok()
-            .and_then(|g| g.as_ref().cloned())
-        {
-            Some(c) => c,
-            None => {
-                warn!("upload: no api client");
-                return;
-            }
-        };
-        if let Some(old_fid) = remote_fileid {
-            // pCloud API has no in-place content update: delete + re-upload.
-            let _ = client.delete_file(old_fid).await;
-            let _ = self.db.execute("DELETE FROM file WHERE id=?1", &[&old_fid]);
-        }
+        let client = self.client()?;
         info!(
             "upload_cache: path={} parent_fid={} name={:?} bytes={}",
             path.display(),
@@ -436,33 +482,43 @@ impl PcloudFs {
             name,
             data.len()
         );
-        match client
-            .upload_file(parent_fid, &name, data, mtime, mtime)
-            .await
-        {
-            Ok(md) => {
-                info!("upload_cache ok: size={:?}", md.size);
-                if let Err(e) = crate::sync::remote::upsert_metadata(&self.db, &md) {
-                    warn!("upsert_metadata failed: {}", e);
-                }
-                self.promote_local(path);
-            }
-            Err(e) => warn!("upload {} failed: {}", path.display(), e),
+        let md = if remote_fileid.is_some() {
+            client.upload_file(parent_fid, &name, data, mtime, mtime).await?
+        } else {
+            client.upload_file_no_overwrite(parent_fid, &name, data, mtime, mtime).await?
+        };
+        let fid = md
+            .file_id()
+            .ok_or_else(|| anyhow::anyhow!("upload response missing file id"))?;
+        crate::sync::remote::upsert_metadata(&self.db, &md)?;
+        if md.name.as_deref() != Some(name.as_str()) {
+            anyhow::bail!(
+                "upload name conflict; uploaded copy retained as {:?}",
+                md.name
+            );
         }
+        if let Some(old) = remote_fileid.filter(|old| *old != fid) {
+            self.db.execute("DELETE FROM file WHERE id=?1", &[&old])?;
+        }
+        let remote_cache = self.cache_path_for(fid);
+        if path != remote_cache {
+            std::fs::copy(path, remote_cache)?;
+        }
+        info!("upload_cache ok: size={:?}", md.size);
+        self.promote_local(path, remote_fileid, fid);
+        Ok(())
     }
 
-    /// After a local file uploads successfully, drop its pending markers so
-    /// the next lookup resolves via the DB.
-    fn promote_local(&self, cache_path: &Path) {
+    /// Keep the inode returned by create valid after the upload.
+    fn promote_local(&self, cache_path: &Path, old_fileid: Option<u64>, fileid: u64) {
         let mut victim = None;
         {
             let mut objs = self.local_objs.lock().unwrap();
             for (ino, obj) in objs.iter() {
-                if let LocalObj::NewFile { cache, .. } = obj {
-                    if cache == cache_path {
-                        victim = Some(*ino);
-                        break;
-                    }
+                let LocalObj::NewFile { cache, .. } = obj;
+                if cache == cache_path {
+                    victim = Some(*ino);
+                    break;
                 }
             }
             if let Some(ino) = victim {
@@ -470,15 +526,29 @@ impl PcloudFs {
             }
         }
         if let Some(ino) = victim {
-            if let Some(p) = self.parent_ino(ino) {
-                self.local_children
-                    .lock()
-                    .unwrap()
-                    .entry(p)
-                    .or_default()
-                    .retain(|(i, _, _)| *i != ino);
+            self.remember(ino, InoKind::File(fileid));
+            self.file_inodes.lock().unwrap().insert(fileid, ino);
+            for children in self.local_children.lock().unwrap().values_mut() {
+                children.retain(|(child, _, _)| *child != ino);
             }
-            self.ino_map.lock().unwrap().remove(&ino);
+        }
+        if let Some(old) = old_fileid {
+            let mut inodes = self.file_inodes.lock().unwrap();
+            let ino = inodes.remove(&old).unwrap_or_else(|| file_ino(old));
+            inodes.insert(fileid, ino);
+            drop(inodes);
+            for kind in self.ino_map.lock().unwrap().values_mut() {
+                if matches!(kind, InoKind::File(fid) if *fid == old) {
+                    *kind = InoKind::File(fileid);
+                }
+            }
+        }
+        for handle in self.handles.lock().unwrap().values_mut() {
+            if handle.path == cache_path
+                || (old_fileid.is_some() && handle.remote_fileid == old_fileid)
+            {
+                handle.remote_fileid = Some(fileid);
+            }
         }
     }
 
@@ -491,6 +561,27 @@ impl PcloudFs {
         }
         h.dirty = false;
         Some((h.path.clone(), h.remote_fileid))
+    }
+
+    fn sync_handle(&self, fh: u64) -> anyhow::Result<()> {
+        {
+            let handles = self.handles.lock().unwrap();
+            let handle = handles
+                .get(&fh)
+                .ok_or_else(|| anyhow::anyhow!("unknown file handle"))?;
+            if let Some(error) = &handle.upload_error {
+                anyhow::bail!("{error}");
+            }
+        }
+        if let Some((path, remote_fileid)) = self.take_dirty(fh) {
+            if let Err(e) = self.upload_blocking(&path, remote_fileid) {
+                if let Some(handle) = self.handles.lock().unwrap().get_mut(&fh) {
+                    handle.upload_error = Some(e.to_string());
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -586,7 +677,11 @@ impl Filesystem for PcloudFs {
                     Some(InoKind::File(fid)) => {
                         if let Some(cache) = self.ensure_cached(fid) {
                             let _ = set_path_len(cache.as_path(), new_size);
-                            self.upload_blocking(&cache, Some(fid));
+                            if let Err(e) = self.upload_blocking(&cache, Some(fid)) {
+                                warn!("truncate upload failed: {e}");
+                                reply.error(libc::EIO);
+                                return;
+                            }
                         }
                     }
                     _ => {}
@@ -617,6 +712,15 @@ impl Filesystem for PcloudFs {
             Some(InoKind::Folder(f)) => Some(f),
             _ => None,
         };
+        let local_names: std::collections::HashSet<String> = self
+            .local_children
+            .lock()
+            .unwrap()
+            .get(&ino)
+            .into_iter()
+            .flatten()
+            .map(|(_, name, _)| name.clone())
+            .collect();
         if let Some(pfid) = parent_fid {
             if let Ok(rows) = self.db.with_conn(|c| {
                 let mut st = c.prepare("SELECT id, name FROM folder WHERE parentfolderid=?1")?;
@@ -629,6 +733,9 @@ impl Filesystem for PcloudFs {
                 Ok(v)
             }) {
                 for (fid, name) in rows {
+                    if local_names.contains(&name) {
+                        continue;
+                    }
                     let cino = folder_ino(fid);
                     self.remember(cino, InoKind::Folder(fid));
                     entries.push((cino, FileType::Directory, name));
@@ -645,7 +752,10 @@ impl Filesystem for PcloudFs {
                 Ok(v)
             }) {
                 for (fid, name) in rows {
-                    let cino = file_ino(fid);
+                    if local_names.contains(&name) {
+                        continue;
+                    }
+                    let cino = self.remote_file_ino(fid);
                     self.remember(cino, InoKind::File(fid));
                     entries.push((cino, FileType::RegularFile, name));
                 }
@@ -777,7 +887,8 @@ impl Filesystem for PcloudFs {
                     Handle {
                         path,
                         remote_fileid,
-                        dirty: flags & O_TRUNC != 0,
+                        dirty: existing.is_none() || flags & O_TRUNC != 0,
+                        upload_error: None,
                     },
                 );
                 reply.created(&TTL, &attr, 0, fh, 0);
@@ -808,22 +919,16 @@ impl Filesystem for PcloudFs {
                 return;
             }
         };
-        let n = self.next_local_ino.fetch_add(1, Ordering::Relaxed);
-        let ino = local_dir_ino(n);
-        self.local_objs.lock().unwrap().insert(
-            ino,
-            LocalObj::NewDir {
-                parent_folderid: parent_fid,
-                name: name_str.clone(),
-            },
-        );
-        self.remember(ino, InoKind::LocalDir);
-        self.local_children
-            .lock()
-            .unwrap()
-            .entry(parent)
-            .or_default()
-            .push((ino, name_str, true));
+        let fid = match self.create_remote_folder(parent_fid, &name_str) {
+            Ok(fid) => fid,
+            Err(e) => {
+                warn!("create folder failed: {e}");
+                reply.error(libc::EIO);
+                return;
+            }
+        };
+        let ino = folder_ino(fid);
+        self.remember(ino, InoKind::Folder(fid));
         match self.attr_for(ino) {
             Some(attr) => reply.entry(&TTL, &attr, 0),
             None => reply.error(libc::ENOENT),
@@ -837,22 +942,18 @@ impl Filesystem for PcloudFs {
         };
         match self.kind_of(child) {
             Some(InoKind::File(fid)) => {
-                let client = self
-                    .engine
-                    .client_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().cloned());
-                if let Some(client) = client {
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        let _ = rt.block_on(client.delete_file(fid));
-                    });
+                let result = (|| -> anyhow::Result<()> {
+                    let client = self.client()?;
+                    self.run_remote(client.delete_file(fid))??;
+                    self.db.execute("DELETE FROM file WHERE id=?1", &[&fid])?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    warn!("delete file failed: {e}");
+                    reply.error(libc::EIO);
+                    return;
                 }
-                let _ = self.db.execute("DELETE FROM file WHERE id=?1", &[&fid]);
+                self.file_inodes.lock().unwrap().remove(&fid);
                 let _ = std::fs::remove_file(self.cache_path_for(fid));
             }
             Some(InoKind::LocalFile) => {
@@ -884,7 +985,6 @@ impl Filesystem for PcloudFs {
         };
         match self.kind_of(child) {
             Some(InoKind::Folder(fid)) => {
-                // Promote pending local dir first if any children are local.
                 let has_remote_kids = self
                     .db
                     .with_conn(|c| {
@@ -908,36 +1008,17 @@ impl Filesystem for PcloudFs {
                     reply.error(libc::ENOTEMPTY);
                     return;
                 }
-                let client = self
-                    .engine
-                    .client_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().cloned());
-                if let Some(client) = client {
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        let _ = rt.block_on(client.delete_folder(fid, false));
-                    });
-                }
-                let _ = self.db.execute("DELETE FROM folder WHERE id=?1", &[&fid]);
-            }
-            Some(InoKind::LocalDir) => {
-                let has_kids = self
-                    .local_children
-                    .lock()
-                    .unwrap()
-                    .get(&child)
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                if has_kids {
-                    reply.error(libc::ENOTEMPTY);
+                let result = (|| -> anyhow::Result<()> {
+                    let client = self.client()?;
+                    self.run_remote(client.delete_folder(fid, false))??;
+                    self.db.execute("DELETE FROM folder WHERE id=?1", &[&fid])?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    warn!("delete folder failed: {e}");
+                    reply.error(libc::EIO);
                     return;
                 }
-                self.local_objs.lock().unwrap().remove(&child);
             }
             _ => {
                 reply.error(libc::ENOTDIR);
@@ -961,9 +1042,13 @@ impl Filesystem for PcloudFs {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
+        if flags & !(libc::RENAME_NOREPLACE as u32) != 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let Some(child) = self.lookup_child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -982,52 +1067,25 @@ impl Filesystem for PcloudFs {
             }
         };
         let is_dir = ino_is_dir(child);
+        let local = matches!(self.kind_of(child), Some(InoKind::LocalFile));
         match self.kind_of(child) {
-            Some(InoKind::File(fid)) => {
-                let client = self
-                    .engine
-                    .client_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().cloned());
-                if let Some(client) = client {
-                    let nn = new_name.clone();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        let _ = rt.block_on(client.rename_file(fid, &nn, Some(new_parent_fid)));
-                    });
+            Some(kind @ (InoKind::File(_) | InoKind::Folder(_))) => {
+                if let Err(e) = self.rename_remote(
+                    kind,
+                    &new_name,
+                    new_parent_fid,
+                    flags & libc::RENAME_NOREPLACE as u32 != 0,
+                ) {
+                    warn!("rename failed: {e}");
+                    let errno = match e.downcast_ref::<crate::api::ApiError>() {
+                        Some(crate::api::ApiError::Api { code: 2004, .. }) => libc::EEXIST,
+                        _ => libc::EIO,
+                    };
+                    reply.error(errno);
+                    return;
                 }
-                let _ = self.db.execute(
-                    "UPDATE file SET name=?1, parentfolderid=?2 WHERE id=?3",
-                    rusqlite::params![new_name, new_parent_fid, fid],
-                );
             }
-            Some(InoKind::Folder(fid)) => {
-                let client = self
-                    .engine
-                    .client_slot()
-                    .try_read()
-                    .ok()
-                    .and_then(|g| g.as_ref().cloned());
-                if let Some(client) = client {
-                    let nn = new_name.clone();
-                    std::thread::spawn(move || {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .unwrap();
-                        let _ = rt.block_on(client.rename_folder(fid, &nn, Some(new_parent_fid)));
-                    });
-                }
-                let _ = self.db.execute(
-                    "UPDATE folder SET name=?1, parentfolderid=?2 WHERE id=?3",
-                    rusqlite::params![new_name, new_parent_fid, fid],
-                );
-            }
-            Some(InoKind::LocalFile) | Some(InoKind::LocalDir) => {
+            Some(InoKind::LocalFile) => {
                 let mut objs = self.local_objs.lock().unwrap();
                 if let Some(obj) = objs.get_mut(&child) {
                     match obj {
@@ -1035,13 +1093,6 @@ impl Filesystem for PcloudFs {
                             name,
                             parent_folderid,
                             ..
-                        } => {
-                            *name = new_name.clone();
-                            *parent_folderid = new_parent_fid;
-                        }
-                        LocalObj::NewDir {
-                            name,
-                            parent_folderid,
                         } => {
                             *name = new_name.clone();
                             *parent_folderid = new_parent_fid;
@@ -1054,18 +1105,17 @@ impl Filesystem for PcloudFs {
                 return;
             }
         }
-        self.local_children
-            .lock()
-            .unwrap()
-            .entry(parent)
-            .or_default()
-            .retain(|(i, _, _)| *i != child);
-        self.local_children
-            .lock()
-            .unwrap()
-            .entry(newparent)
-            .or_default()
-            .push((child, new_name, is_dir));
+        if local {
+            let mut children = self.local_children.lock().unwrap();
+            children
+                .entry(parent)
+                .or_default()
+                .retain(|(i, _, _)| *i != child);
+            children
+                .entry(newparent)
+                .or_default()
+                .push((child, new_name, is_dir));
+        }
         reply.ok();
     }
 
@@ -1134,6 +1184,7 @@ impl Filesystem for PcloudFs {
                 path,
                 remote_fileid,
                 dirty: write && trunc,
+                upload_error: None,
             },
         );
         reply.opened(fh, 0);
@@ -1201,6 +1252,10 @@ impl Filesystem for PcloudFs {
                 reply.error(libc::EBADF);
                 return;
             };
+            if h.upload_error.is_some() {
+                reply.error(libc::EIO);
+                return;
+            }
             h.dirty = true;
             (h.path.clone(), h.remote_fileid.is_none())
         };
@@ -1229,10 +1284,12 @@ impl Filesystem for PcloudFs {
     }
 
     fn flush(&mut self, _req: &Request, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
-        // flush() fires on every close() of a file description and can arrive
-        // before pending writeback writes; it is advisory only. Uploads happen
-        // on fsync() and release() (last close), when all writes have landed.
         debug!("fuse flush: ino={} fh={}", _ino, fh);
+        if let Err(e) = self.sync_handle(fh) {
+            warn!("flush upload failed: {e}");
+            reply.error(libc::EIO);
+            return;
+        }
         reply.ok();
     }
 
@@ -1244,8 +1301,10 @@ impl Filesystem for PcloudFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        if let Some((path, remote_fileid)) = self.take_dirty(fh) {
-            self.upload_blocking(&path, remote_fileid);
+        if let Err(e) = self.sync_handle(fh) {
+            warn!("fsync upload failed: {e}");
+            reply.error(libc::EIO);
+            return;
         }
         reply.ok();
     }
@@ -1265,7 +1324,11 @@ impl Filesystem for PcloudFs {
         if let Some(h) = handle {
             if h.dirty {
                 // Synchronous upload on last close.
-                self.upload_blocking(&h.path, h.remote_fileid);
+                if let Err(e) = self.upload_blocking(&h.path, h.remote_fileid) {
+                    warn!("release upload failed: {e}");
+                    reply.error(libc::EIO);
+                    return;
+                }
             }
         }
         reply.ok();
@@ -1371,6 +1434,10 @@ pub fn mount(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod mock_api;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::Metadata;
@@ -1395,15 +1462,13 @@ mod tests {
 
     fn make_fs() -> (PcloudFs, Arc<Db>, PathBuf) {
         let dir = tempdir("fs");
-        // Point the FUSE cache at the temp HOME so PcloudFs::new doesn't touch ~/.pcloud.
-        std::env::set_var("HOME", &dir);
         let db = Arc::new(Db::open(&dir.join("data.db")).unwrap());
         let engine = Arc::new(Engine::new(
             Config::default(),
             db.clone(),
             Arc::new(crate::settings::Flags::default()),
         ));
-        (PcloudFs::new(engine, db.clone()), db, dir)
+        (PcloudFs::with_cache_root(engine, db.clone(), dir.join("cache")), db, dir)
     }
 
     fn md_file(parent: u64, name: &str, fid: u64, size: u64) -> Metadata {
@@ -1488,18 +1553,92 @@ mod tests {
         assert_eq!(fs.lookup_child(ROOT_INO, OsStr::new("new.txt")).unwrap(), lino);
         assert_eq!(fs.parent_ino(lino), Some(ROOT_INO));
 
-        fs.promote_local(&cache);
+        fs.promote_local(&cache, None, 999);
 
-        // After promotion the local markers are gone and lookup resolves remote.
+        // The inode returned to the kernel remains valid after promotion.
         assert!(fs.local_objs.lock().unwrap().is_empty());
-        assert!(fs
-            .local_children
-            .lock()
-            .unwrap()
-            .get(&ROOT_INO)
-            .map(|v| v.is_empty())
-            .unwrap_or(true));
-        assert_eq!(fs.lookup_child(ROOT_INO, OsStr::new("new.txt")).unwrap(), file_ino(999));
+        assert_eq!(fs.lookup_child(ROOT_INO, OsStr::new("new.txt")).unwrap(), lino);
+        assert!(matches!(fs.kind_of(lino), Some(InoKind::File(999))));
+        assert_eq!(fs.attr_for(lino).unwrap().size, 11);
+    }
+
+    #[test]
+    fn staged_file_is_published_without_overwriting() {
+        use super::mock_api::{MockResponse, MockServer};
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let server = rt.block_on(MockServer::spawn(Arc::new(|req| {
+            let md = match req.endpoint.as_str() {
+                "/createfolder" => serde_json::json!({
+                    "folderid": 42, "parentfolderid": 0, "name": "stage",
+                    "isfolder": true, "modified": 100
+                }),
+                "/uploadfile" => {
+                    assert_eq!(req.q("renameifexists"), Some("1"));
+                    if req.q("filename") == Some("bad") {
+                        return MockResponse::ok_json(&serde_json::json!({"result": 2008, "error": "quota"}));
+                    }
+                    return MockResponse::ok_json(&serde_json::json!({"metadata": [{
+                        "fileid": 100, "parentfolderid": 42, "name": "item",
+                        "isfolder": false, "size": 5, "modified": 100
+                    }]}));
+                }
+                "/copyfile" => {
+                    assert_eq!(req.q("noover"), Some("1"));
+                    assert_eq!(req.q("toname"), Some("result"));
+                    if req.q("tofolderid") == Some("99") {
+                        return MockResponse::ok_json(&serde_json::json!({"result": 2004, "error": "exists"}));
+                    }
+                    serde_json::json!({
+                        "fileid": 101, "parentfolderid": 0, "name": "result",
+                        "isfolder": false, "size": 5, "modified": 100
+                    })
+                }
+                "/deletefile" => return MockResponse::ok_json(&serde_json::json!({})),
+                _ => panic!("unexpected endpoint {}", req.endpoint),
+            };
+            MockResponse::ok_json(&serde_json::json!({"metadata": md}))
+        })));
+        let (fs, _db, dir) = make_fs();
+        *fs.engine.client_slot().try_write().unwrap() =
+            Some(crate::api::Client::with_auth(&format!("http://{}", server.addr), "test").unwrap());
+        let folder = fs.create_remote_folder(0, "stage").unwrap();
+        assert_eq!(folder, 42);
+        let parent = folder_ino(folder);
+        fs.remember(parent, InoKind::Folder(folder));
+        let cache = dir.join("item");
+        std::fs::write(&cache, b"hello").unwrap();
+        let ino = local_file_ino(1);
+        fs.local_objs.lock().unwrap().insert(ino, LocalObj::NewFile {
+            cache: cache.clone(), parent_folderid: folder, name: "item".into(), size: 5, mtime: 100,
+        });
+        fs.remember(ino, InoKind::LocalFile);
+        fs.local_children.lock().unwrap().entry(parent).or_default().push((ino, "item".into(), false));
+        fs.upload_blocking(&cache, None).unwrap();
+        assert!(matches!(fs.kind_of(ino), Some(InoKind::File(100))));
+        assert_eq!(fs.lookup_child(parent, OsStr::new("item")), Some(ino));
+        assert!(fs.rename_remote(InoKind::File(100), "result", 99, true).is_err());
+        assert!(fs.file_row(100).is_some());
+        assert!(!server.seen().iter().any(|r| r.endpoint == "/deletefile"));
+        fs.rename_remote(InoKind::File(100), "result", 0, true).unwrap();
+        assert!(matches!(fs.kind_of(ino), Some(InoKind::File(101))));
+        assert_eq!(fs.attr_for(ino).unwrap().size, 5);
+        assert!(fs.file_row(100).is_none());
+        assert_eq!(fs.file_row(101).unwrap().1, "result");
+        assert_eq!(std::fs::read(fs.cache_path_for(101)).unwrap(), b"hello");
+
+        let failed_cache = dir.join("bad");
+        std::fs::write(&failed_cache, b"hello").unwrap();
+        let failed_ino = local_file_ino(2);
+        fs.local_objs.lock().unwrap().insert(failed_ino, LocalObj::NewFile {
+            cache: failed_cache.clone(), parent_folderid: folder, name: "bad".into(), size: 5, mtime: 100,
+        });
+        fs.handles.lock().unwrap().insert(7, Handle {
+            path: failed_cache, remote_fileid: None, dirty: true, upload_error: None,
+        });
+        assert!(fs.sync_handle(7).is_err());
+        assert!(fs.sync_handle(7).is_err());
+        assert!(fs.local_objs.lock().unwrap().contains_key(&failed_ino));
+        assert_eq!(server.seen().iter().filter(|r| r.endpoint == "/uploadfile" && r.q("filename") == Some("bad")).count(), 1);
     }
 
     #[test]
@@ -1509,11 +1648,11 @@ mod tests {
         std::fs::write(&p, b"x").unwrap();
         fs.handles.lock().unwrap().insert(
             7,
-            Handle { path: p.clone(), remote_fileid: None, dirty: true },
+            Handle { path: p.clone(), remote_fileid: None, dirty: true, upload_error: None },
         );
         fs.handles.lock().unwrap().insert(
             8,
-            Handle { path: p.clone(), remote_fileid: Some(5), dirty: false },
+            Handle { path: p.clone(), remote_fileid: Some(5), dirty: false, upload_error: None },
         );
         let (path, fid) = fs.take_dirty(7).unwrap();
         assert_eq!(path, p);

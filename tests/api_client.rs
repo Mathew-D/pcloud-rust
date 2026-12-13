@@ -282,7 +282,7 @@ async fn folder_mutations_hit_right_endpoints() {
             "parentfolderid": 0, "created": 1, "modified": 2
         });
         match req.endpoint.as_str() {
-            "/createfolder" => MockResponse::ok_json(&serde_json::json!({
+            "/createfolder" | "/renamefolder" => MockResponse::ok_json(&serde_json::json!({
                 "result": 0, "metadata": md
             })),
             "/deletefolder" => MockResponse::ok_json(&serde_json::json!({"result": 0})),
@@ -293,9 +293,13 @@ async fn folder_mutations_hit_right_endpoints() {
     let c = Client::new(&format!("http://{}", srv.addr)).unwrap();
     let md = c.create_folder(0, "newdir").await.unwrap();
     assert_eq!(md.folder_id(), Some(9));
+    c.rename_folder(9, "renamed", Some(0)).await.unwrap();
     c.delete_folder(9, false).await.unwrap();
-    let eps: Vec<String> = srv.seen().iter().map(|r| r.endpoint.clone()).collect();
-    assert_eq!(eps, vec!["/createfolder".to_string(), "/deletefolder".to_string()]);
+    let seen = srv.seen();
+    assert_eq!(seen[0].q("name"), Some("newdir"));
+    assert_eq!(seen[1].q("toname"), Some("renamed"));
+    let eps: Vec<String> = seen.iter().map(|r| r.endpoint.clone()).collect();
+    assert_eq!(eps, vec!["/createfolder", "/renamefolder", "/deletefolder"]);
 }
 
 #[tokio::test]
@@ -318,6 +322,7 @@ async fn file_mutations_hit_right_endpoints() {
     let md = c.rename_file(33, "renamed.txt", None).await.unwrap();
     assert_eq!(md.file_id(), Some(33));
     c.delete_file(33).await.unwrap();
+    assert_eq!(srv.seen()[0].q("toname"), Some("renamed.txt"));
     let eps: Vec<String> = srv.seen().iter().map(|r| r.endpoint.clone()).collect();
     assert_eq!(eps, vec!["/renamefile".to_string(), "/deletefile".to_string()]);
 }
