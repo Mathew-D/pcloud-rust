@@ -20,6 +20,8 @@ releases the mount.
 Open **Settings…** in the tray menu to edit settings. Save applies them on
 the next daemon start; Cancel discards changes. The save-password choice also
 applies immediately to sign-ins made from the tray.
+Use **Open Mount** in the tray menu to open the active mount in the system
+file manager (requires `xdg-open`); the option is available while mounted.
 Disabling **Save password** prevents future password saves but does not remove
 a password already stored in the database.
 

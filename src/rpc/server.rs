@@ -84,6 +84,13 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                 "mounted": mounted,
             }))
         }
+        "mount_path" => match state.mount_point.as_deref() {
+            Some(path) => match mounted_path(path) {
+                Ok(path) => Reply::ok(serde_json::json!(path)),
+                Err(error) => Reply::err(format!("cannot open mount: {error:#}")),
+            },
+            None => Reply::err("no mount point configured"),
+        },
         "pending" => Reply::ok(serde_json::json!(state.engine.pending_count())),
         "sync_list" | "listsync" => {
             let list = state.engine.list_sync_folders().await;
@@ -155,6 +162,20 @@ fn is_mounted(mount_point: &Path) -> anyhow::Result<bool> {
     Ok(mount_info_has_path(&mount_info, &mount_point))
 }
 
+fn mounted_path(mount_point: &Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+
+    let path = std::fs::canonicalize(mount_point)
+        .with_context(|| format!("cannot resolve mount point {}", mount_point.display()))?;
+    if !is_mounted(&path)? {
+        anyhow::bail!("{} is not mounted", path.display());
+    }
+    Ok(path
+        .to_str()
+        .context("mount path is not valid UTF-8")?
+        .to_owned())
+}
+
 fn mount_info_has_path(mount_info: &str, mount_point: &Path) -> bool {
     use std::os::unix::ffi::OsStringExt;
 
@@ -203,5 +224,18 @@ mod tests {
             mount_info,
             Path::new("/home/user/pcloud")
         ));
+    }
+
+    #[test]
+    fn mounted_path_requires_an_existing_mount() {
+        assert_eq!(mounted_path(Path::new("/")).unwrap(), "/");
+        let dir = std::env::temp_dir().join(format!("pcloudrs-not-mounted-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(mounted_path(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("not mounted"));
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(mounted_path(&dir).is_err());
     }
 }

@@ -72,7 +72,7 @@
             doCheck = false; # `cargo test` needs a display for some crates; run manually
 
             # Prefer NixOS's setuid fusermount3 wrapper over the raw fuse3
-            # store binary; zenity provides the tray's credential/2FA dialogs.
+            # store binary; zenity provides dialogs and xdg-open opens the mount.
             # wrapGAppsHook4 supplies GTK's runtime environment.
             postInstall = ''
               install -Dm644 pcloudrs.desktop $out/share/applications/pcloudrs.desktop
@@ -85,7 +85,7 @@
                 --prefix PATH : /run/wrappers/bin:${lib.makeBinPath [ pkgs.fuse3 ]}
               wrapProgram $out/bin/pcloudrs-tray \
                 --prefix PATH : $out/bin \
-                --prefix PATH : ${lib.makeBinPath [ pkgs.zenity pkgs.dbus ]}
+                --prefix PATH : ${lib.makeBinPath [ pkgs.zenity pkgs.dbus pkgs.xdg-utils ]}
             '';
 
             meta = {
@@ -109,6 +109,7 @@
             gsettings-desktop-schemas
             fuse3
             zenity
+            xdg-utils
           ];
         in
         {

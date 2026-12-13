@@ -81,6 +81,13 @@ impl Tray for TrayState {
             .into(),
             MenuItem::Separator,
             StandardItem {
+                label: "Open Mount".into(),
+                enabled: self.mounted,
+                activate: Box::new(|_| open_mount()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Pause Sync".into(),
                 activate: Box::new(|_| spawn_rpc("sync_pause", None)),
                 ..Default::default()
@@ -323,15 +330,55 @@ fn open_config_gui() {
             Ok(status) => format!("Settings exited with {status}"),
             Err(error) => format!("Could not open settings: {error}"),
         };
-        let message = format!("{error} ({})", program.display());
-        eprintln!("{message}");
-        if let Err(error) = std::process::Command::new("zenity")
-            .args(["--error", "--title=pcloudrs", &format!("--text={message}")])
-            .status()
-        {
-            eprintln!("Could not show settings error: {error}");
+        show_error(&format!("{error} ({})", program.display()));
+    });
+}
+
+fn show_error(message: &str) {
+    eprintln!("{message}");
+    if let Err(error) = std::process::Command::new("zenity")
+        .args(["--error", "--title=pcloudrs", &format!("--text={message}")])
+        .status()
+    {
+        eprintln!("Could not show error: {error}");
+    }
+}
+
+fn open_mount() {
+    std::thread::spawn(|| {
+        let result = (|| -> Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            let response = rt
+                .block_on(pcloudrs::rpc::client::call("mount_path", None))
+                .map_err(|error| format!("{error:#}"))?;
+            launch_file_manager(&response, std::ffi::OsStr::new("xdg-open"))
+        })();
+        if let Err(error) = result {
+            show_error(&format!("Could not open mount: {error}"));
         }
     });
+}
+
+fn launch_file_manager(
+    response: &serde_json::Value,
+    program: &std::ffi::OsStr,
+) -> Result<(), String> {
+    let path = response
+        .as_str()
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .ok_or("daemon returned an invalid mount path")?;
+    let status = std::process::Command::new(program)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("could not launch xdg-open: {error}"))?;
+    if !status.success() {
+        return Err(format!("xdg-open exited with {status}"));
+    }
+    Ok(())
 }
 
 /// Make sure the daemon is running. Prompts for credentials via zenity
@@ -613,6 +660,47 @@ mod tests {
         let connected_and_mounted = icon("connected", true);
         assert_ne!(connected_and_mounted, icon("connected", false));
         assert_ne!(connected_and_mounted, icon("error", true));
+    }
+
+    #[test]
+    fn open_mount_menu_is_enabled_only_when_mounted() {
+        for mounted in [false, true] {
+            let tray = TrayState {
+                mounted,
+                ..Default::default()
+            };
+            let enabled = tray.menu().into_iter().find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Open Mount" => Some(item.enabled),
+                _ => None,
+            });
+            assert_eq!(enabled, Some(mounted));
+        }
+    }
+
+    #[test]
+    fn file_manager_receives_mount_path_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("pcloudrs-open-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let program = dir.join("opener");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = '/tmp/drive space;name' ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(launch_file_manager(
+            &serde_json::json!("/tmp/drive space;name"),
+            program.as_os_str()
+        )
+        .is_ok());
+        assert!(
+            launch_file_manager(&serde_json::json!("relative/path"), program.as_os_str()).is_err()
+        );
+        assert!(launch_file_manager(&serde_json::json!("/wrong"), program.as_os_str()).is_err());
+        std::fs::remove_file(program).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
