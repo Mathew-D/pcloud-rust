@@ -295,6 +295,23 @@ impl Engine {
             .map(|j| j.spec.path.clone())
     }
 
+    /// Force-remove a fuse upload job after a panic — resolves waiters
+    /// with an error and releases its counted bytes.
+    fn abort_fuse_upload(&self, path: &Path) {
+        let job = self
+            .fuse_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        if let Some(job) = job {
+            for (_, tx) in job.waiters {
+                let _ = tx.send(Err("upload aborted".to_string()));
+            }
+            self.transfer_bytes
+                .fetch_sub(job.bytes, Ordering::Relaxed);
+        }
+    }
+
     /// Whether an upload for `path` is queued or in flight — the FUSE
     /// side must not delete the staging file while this is true.
     pub fn fuse_upload_active(&self, path: &Path) -> bool {
@@ -1719,7 +1736,14 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        if this.do_download(&job).await {
+                        // catch_unwind: a panic must not leak the job's
+                        // bytes — the job is already out of the map, so a
+                        // panicked task has reached a terminal state.
+                        let done = futures_util::FutureExt::catch_unwind(
+                            std::panic::AssertUnwindSafe(this.do_download(&job)),
+                        )
+                        .await;
+                        if !matches!(done, Ok(false)) {
                             this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
                         }
                         this.recount_pending().await;
@@ -1740,7 +1764,17 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        this.run_fuse_upload(path).await;
+                        let res = futures_util::FutureExt::catch_unwind(
+                            std::panic::AssertUnwindSafe(this.run_fuse_upload(path.clone())),
+                        )
+                        .await;
+                        if res.is_err() {
+                            // Panic outside the protected upload pass —
+                            // force the job out of the map so it can't
+                            // wedge the queue or leak its bytes.
+                            warn!("fuse upload {} panicked", path.display());
+                            this.abort_fuse_upload(&path);
+                        }
                         this.recount_pending().await;
                     });
                     continue;
@@ -1759,7 +1793,11 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        if this.do_upload(&job).await {
+                        let done = futures_util::FutureExt::catch_unwind(
+                            std::panic::AssertUnwindSafe(this.do_upload(&job)),
+                        )
+                        .await;
+                        if !matches!(done, Ok(false)) {
                             this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
                         }
                         this.recount_pending().await;
@@ -2050,7 +2088,14 @@ impl Engine {
                     spec.no_overwrite = false;
                 }
             }
-            let result = self.do_fuse_upload(&spec).await;
+            // catch_unwind: a panic must take the Err path below so the
+            // job is removed, waiters resolved, and bytes released —
+            // otherwise the entry would sit in the map forever.
+            let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                self.do_fuse_upload(&spec),
+            ))
+            .await
+            .unwrap_or_else(|_| Err("upload panicked".to_string()));
             let mut rerun = false;
             {
                 let mut map = self.fuse_uploads.lock().unwrap();

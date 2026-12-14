@@ -75,24 +75,25 @@ struct Handle {
     upload_error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct PcloudFs {
     engine: Arc<Engine>,
     db: Arc<Db>,
     cache_root: PathBuf,
-    ino_map: Mutex<HashMap<u64, InoKind>>,
-    file_inodes: Mutex<HashMap<u64, u64>>,
-    local_objs: Mutex<HashMap<u64, LocalObj>>,
-    local_children: Mutex<HashMap<u64, Vec<(u64, String, bool)>>>,
-    handles: Mutex<HashMap<u64, Handle>>,
+    ino_map: Arc<Mutex<HashMap<u64, InoKind>>>,
+    file_inodes: Arc<Mutex<HashMap<u64, u64>>>,
+    local_objs: Arc<Mutex<HashMap<u64, LocalObj>>>,
+    local_children: Arc<Mutex<HashMap<u64, Vec<(u64, String, bool)>>>>,
+    handles: Arc<Mutex<HashMap<u64, Handle>>>,
     /// Per-fileid locks so concurrent opens of the same uncached file don't
     /// interleave writes into the same .part tmp file.
-    dl_locks: Mutex<HashMap<u64, Arc<std::sync::Mutex<()>>>>,
+    dl_locks: Arc<Mutex<HashMap<u64, Arc<std::sync::Mutex<()>>>>>,
     /// Max bytes for `files/` cache; 0 = unlimited.
     cache_limit: u64,
     /// Last time cache enforcement ran (unix secs) — throttles directory scans.
-    last_enforce: AtomicU64,
-    next_local_ino: AtomicU64,
-    next_handle: AtomicU64,
+    last_enforce: Arc<AtomicU64>,
+    next_local_ino: Arc<AtomicU64>,
+    next_handle: Arc<AtomicU64>,
 }
 
 impl PcloudFs {
@@ -122,16 +123,16 @@ impl PcloudFs {
             engine,
             db,
             cache_root,
-            ino_map: Mutex::new(ino_map),
-            file_inodes: Mutex::new(HashMap::new()),
-            local_objs: Mutex::new(HashMap::new()),
-            local_children: Mutex::new(HashMap::new()),
-            handles: Mutex::new(HashMap::new()),
-            dl_locks: Mutex::new(HashMap::new()),
+            ino_map: Arc::new(Mutex::new(ino_map)),
+            file_inodes: Arc::new(Mutex::new(HashMap::new())),
+            local_objs: Arc::new(Mutex::new(HashMap::new())),
+            local_children: Arc::new(Mutex::new(HashMap::new())),
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            dl_locks: Arc::new(Mutex::new(HashMap::new())),
             cache_limit,
-            last_enforce: AtomicU64::new(0),
-            next_local_ino: AtomicU64::new(1),
-            next_handle: AtomicU64::new(1),
+            last_enforce: Arc::new(AtomicU64::new(0)),
+            next_local_ino: Arc::new(AtomicU64::new(1)),
+            next_handle: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -848,6 +849,358 @@ impl PcloudFs {
         h.dirty = false;
         Some((h.path.clone(), h.remote_fileid))
     }
+    fn do_setattr(
+        &self,
+        ino: u64,
+        fh: Option<u64>,
+        size: Option<u64>,
+        mtime: Option<TimeOrNow>,
+    ) -> Result<FileAttr, i32> {
+        if let Some(new_size) = size {
+            // Prefer open handle.
+            let mut handled = false;
+            {
+                let mut handles = self.handles.lock().unwrap();
+                if let Some(h) = handles.get_mut(&fh.unwrap_or(0)) {
+                    // If the handle points at the shared cache file, stage
+                    // the truncation in tmp — a failed upload must not
+                    // corrupt the cache.
+                    let is_cache = h.remote_fileid.is_some()
+                        && h.path.starts_with(self.cache_root.join("files"));
+                    if is_cache {
+                        let tmp = self.tmp_path();
+                        if std::fs::copy(&h.path, &tmp).is_ok() {
+                            let _ = set_path_len(&tmp, new_size);
+                            h.path = tmp;
+                        }
+                    } else {
+                        let _ = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&h.path)
+                            .and_then(|f| f.set_len(new_size));
+                    }
+                    h.dirty = true;
+                    handled = true;
+                }
+            }
+            if !handled {
+                match self.kind_of(ino) {
+                    Some(InoKind::LocalFile) => {
+                        if let Some(LocalObj::NewFile { cache, size: s, .. }) =
+                            self.local_objs.lock().unwrap().get_mut(&ino)
+                        {
+                            let _ = set_path_len(cache.as_path(), new_size);
+                            *s = new_size;
+                        }
+                    }
+                    Some(InoKind::File(fid)) => {
+                        if let Some(cache) = self.ensure_cached(fid) {
+                            // Stage in tmp — truncating the cache in place
+                            // would corrupt it if the upload fails.
+                            let tmp = self.tmp_path();
+                            if std::fs::copy(&cache, &tmp).is_ok()
+                                && set_path_len(&tmp, new_size).is_ok()
+                            {
+                                // Queue the truncation upload — it lands
+                                // asynchronously like any other write.
+                                if let Err(e) =
+                                    self.enqueue_upload_path(&tmp, Some(fid), ino)
+                                {
+                                    warn!("truncate upload failed: {e}");
+                                    let _ = std::fs::remove_file(&tmp);
+                                    return Err(libc::EIO);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(mt) = mtime {
+            let secs = time_or_now_unix(&mt);
+            // Apply to the backing file when we already have one locally —
+            // never trigger a download just to set an mtime.
+            let mut target: Option<PathBuf> = fh.and_then(|f| {
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .get(&f)
+                    .map(|h| h.path.clone())
+            });
+            if target.is_none() {
+                target = match self.kind_of(ino) {
+                    Some(InoKind::LocalFile) => self
+                        .local_objs
+                        .lock()
+                        .unwrap()
+                        .get(&ino)
+                        .and_then(|o| match o {
+                            LocalObj::NewFile { cache, .. } => Some(cache.clone()),
+                        }),
+                    Some(InoKind::File(fid)) => {
+                        let p = self.cache_path_for(fid);
+                        p.exists().then_some(p)
+                    }
+                    _ => None,
+                };
+            }
+            if let Some(p) = target {
+                let _ = crate::sync::local::set_file_mtime(&p, secs);
+            }
+            // Reflect in the metadata stores so getattr reports it.
+            match self.kind_of(ino) {
+                Some(InoKind::File(fid)) => {
+                    let _ = self.db.execute(
+                        "UPDATE file SET mtime=?1 WHERE id=?2",
+                        rusqlite::params![secs, fid as i64],
+                    );
+                }
+                Some(InoKind::Folder(fid)) => {
+                    let _ = self.db.execute(
+                        "UPDATE folder SET mtime=?1 WHERE id=?2",
+                        rusqlite::params![secs, fid as i64],
+                    );
+                }
+                Some(InoKind::LocalFile) => {
+                    if let Some(LocalObj::NewFile { mtime: m, .. }) =
+                        self.local_objs.lock().unwrap().get_mut(&ino)
+                    {
+                        *m = secs;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match self.attr_for(ino) {
+            Some(attr) => Ok(attr),
+            None => Err(libc::ENOENT),
+        }
+    }
+
+    fn do_unlink(&self, parent: u64, name: &OsStr) -> Result<(), i32> {
+        let Some(child) = self.lookup_child(parent, name) else {
+            return Err(libc::ENOENT);
+        };
+        // A pending upload must land (or fail) before we delete —
+        // otherwise the remote file would be recreated after the delete.
+        self.wait_upload_for_ino(child);
+        match self.kind_of(child) {
+            Some(InoKind::File(fid)) => {
+                let result = (|| -> anyhow::Result<()> {
+                    let client = self.client()?;
+                    self.run_remote(client.delete_file(fid))??;
+                    self.db.execute("DELETE FROM file WHERE id=?1", &[&fid])?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    warn!("delete file failed: {e}");
+                    return Err(libc::EIO);
+                }
+                self.file_inodes.lock().unwrap().remove(&fid);
+                let _ = std::fs::remove_file(self.cache_path_for(fid));
+            }
+            Some(InoKind::LocalFile) => {
+                if let Some(LocalObj::NewFile { cache, .. }) =
+                    self.local_objs.lock().unwrap().remove(&child)
+                {
+                    let _ = std::fs::remove_file(cache);
+                }
+            }
+            _ => return Err(libc::EPERM),
+        }
+        self.local_children
+            .lock()
+            .unwrap()
+            .entry(parent)
+            .or_default()
+            .retain(|(i, _, _)| *i != child);
+        self.ino_map.lock().unwrap().remove(&child);
+        crate::fs_event!("UNLINK", &name.to_string_lossy());
+        Ok(())
+    }
+
+    fn do_rename(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+    ) -> Result<(), i32> {
+        if flags & !(libc::RENAME_NOREPLACE as u32) != 0 {
+            return Err(libc::EINVAL);
+        }
+        let Some(child) = self.lookup_child(parent, name) else {
+            return Err(libc::ENOENT);
+        };
+        // Wait out any in-flight upload so the rename applies to the
+        // promoted remote file (or the still-local object) — never to a
+        // stale pre-upload state.
+        self.wait_upload_for_ino(child);
+        let new_name = newname.to_string_lossy().to_string();
+        if let Some(existing) = self.lookup_child(newparent, newname) {
+            if existing == child {
+                return Ok(()); // rename onto itself — no-op
+            }
+            if flags & libc::RENAME_NOREPLACE as u32 != 0 {
+                return Err(libc::EEXIST);
+            }
+            // POSIX rename replaces the destination — remove it first.
+            match self.destroy_inode(existing) {
+                Ok(()) => {
+                    self.local_children
+                        .lock()
+                        .unwrap()
+                        .entry(newparent)
+                        .or_default()
+                        .retain(|(i, _, _)| *i != existing);
+                    self.ino_map.lock().unwrap().remove(&existing);
+                }
+                Err(e) => {
+                    return Err(if e.to_string().contains("not empty") {
+                        libc::ENOTEMPTY
+                    } else {
+                        libc::EIO
+                    });
+                }
+            }
+        }
+        let new_parent_fid = match self.kind_of(newparent) {
+            Some(InoKind::Root) => 0,
+            Some(InoKind::Folder(f)) => f,
+            _ => return Err(libc::ENOENT),
+        };
+        let is_dir = ino_is_dir(child);
+        let local = matches!(self.kind_of(child), Some(InoKind::LocalFile));
+        match self.kind_of(child) {
+            Some(kind @ (InoKind::File(_) | InoKind::Folder(_))) => {
+                if let Err(e) = self.rename_remote(
+                    kind,
+                    &new_name,
+                    new_parent_fid,
+                    flags & libc::RENAME_NOREPLACE as u32 != 0,
+                ) {
+                    warn!("rename failed: {e}");
+                    return Err(match e.downcast_ref::<crate::api::ApiError>() {
+                        Some(crate::api::ApiError::Api { code: 2004, .. }) => libc::EEXIST,
+                        _ => libc::EIO,
+                    });
+                }
+            }
+            Some(InoKind::LocalFile) => {
+                let mut objs = self.local_objs.lock().unwrap();
+                if let Some(obj) = objs.get_mut(&child) {
+                    match obj {
+                        LocalObj::NewFile {
+                            name,
+                            parent_folderid,
+                            ..
+                        } => {
+                            *name = new_name.clone();
+                            *parent_folderid = new_parent_fid;
+                        }
+                    }
+                }
+            }
+            _ => return Err(libc::EXDEV),
+        }
+        if local {
+            let mut children = self.local_children.lock().unwrap();
+            children
+                .entry(parent)
+                .or_default()
+                .retain(|(i, _, _)| *i != child);
+            children
+                .entry(newparent)
+                .or_default()
+                .push((child, new_name, is_dir));
+        }
+        crate::fs_event!(
+            "RENAME",
+            &format!("{} -> {}", name.to_string_lossy(), newname.to_string_lossy())
+        );
+        Ok(())
+    }
+
+    fn do_open(&self, ino: u64, flags: i32) -> Result<u64, i32> {
+        const O_TRUNC: i32 = 0o1000;
+        let write = flags & 0b11 != 0; // O_WRONLY|O_RDWR low bits
+        let trunc = flags & O_TRUNC != 0;
+
+        if ino_is_dir(ino) {
+            return Err(libc::EISDIR);
+        }
+        let kind = match self.kind_of(ino) {
+            Some(k) => k,
+            None => return Err(libc::ENOENT),
+        };
+        let (path, remote_fileid) = match kind {
+            InoKind::File(fid) => {
+                if write {
+                    // Stage ALL write opens in a tmp file — never mutate the
+                    // shared cache in place. A failed upload or crash would
+                    // otherwise leave the cache corrupt while the remote is
+                    // unchanged, and reads would serve bad data forever.
+                    let p = self.tmp_path();
+                    let staged = if trunc {
+                        std::fs::File::create(&p).is_ok()
+                    } else {
+                        match self.ensure_cached(fid) {
+                            Some(cache) => std::fs::copy(&cache, &p).is_ok(),
+                            None => false,
+                        }
+                    };
+                    if !staged {
+                        return Err(libc::EIO);
+                    }
+                    (p, Some(fid))
+                } else {
+                    let cache = match self.ensure_cached(fid) {
+                        Some(p) => p,
+                        None => return Err(libc::EIO),
+                    };
+                    (cache, Some(fid))
+                }
+            }
+            InoKind::LocalFile => {
+                let cache = match self.local_objs.lock().unwrap().get(&ino) {
+                    Some(LocalObj::NewFile { cache, .. }) => cache.clone(),
+                    _ => return Err(libc::ENOENT),
+                };
+                (cache, None)
+            }
+            _ => return Err(libc::ENOENT),
+        };
+        if trunc {
+            let _ = set_path_len(&path, 0);
+        }
+        // For write opens ensure the file exists.
+        if write {
+            if let Err(e) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+            {
+                warn!("open {}: {}", path.display(), e);
+                return Err(libc::EIO);
+            }
+        }
+        let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.handles.lock().unwrap().insert(
+            fh,
+            Handle {
+                path,
+                remote_fileid,
+                dirty: write && trunc,
+                upload_error: None,
+            },
+        );
+        Ok(fh)
+    }
+
 }
 
 /// Truncate/extend a file at `path` to `len` bytes.
@@ -920,6 +1273,9 @@ impl Filesystem for PcloudFs {
         }
     }
 
+    /// Apply a setattr and return the resulting attr, or an errno.
+    /// Size changes on remote files can trigger a full download +
+    /// staging copy — callers on the dispatch thread should defer.
     fn setattr(
         &mut self,
         _req: &Request,
@@ -939,126 +1295,21 @@ impl Filesystem for PcloudFs {
         reply: ReplyAttr,
     ) {
         self.drain_fuse_done();
-        if let Some(new_size) = size {
-            // Prefer open handle.
-            let mut handled = false;
-            {
-                let mut handles = self.handles.lock().unwrap();
-                if let Some(h) = handles.get_mut(&fh.unwrap_or(0)) {
-                    // If the handle points at the shared cache file, stage
-                    // the truncation in tmp — a failed upload must not
-                    // corrupt the cache.
-                    let is_cache = h.remote_fileid.is_some()
-                        && h.path.starts_with(self.cache_root.join("files"));
-                    if is_cache {
-                        let tmp = self.tmp_path();
-                        if std::fs::copy(&h.path, &tmp).is_ok() {
-                            let _ = set_path_len(&tmp, new_size);
-                            h.path = tmp;
-                        }
-                    } else {
-                        let _ = std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(&h.path)
-                            .and_then(|f| f.set_len(new_size));
-                    }
-                    h.dirty = true;
-                    handled = true;
-                }
-            }
-            if !handled {
-                match self.kind_of(ino) {
-                    Some(InoKind::LocalFile) => {
-                        if let Some(LocalObj::NewFile { cache, size: s, .. }) =
-                            self.local_objs.lock().unwrap().get_mut(&ino)
-                        {
-                            let _ = set_path_len(cache.as_path(), new_size);
-                            *s = new_size;
-                        }
-                    }
-                    Some(InoKind::File(fid)) => {
-                        if let Some(cache) = self.ensure_cached(fid) {
-                            // Stage in tmp — truncating the cache in place
-                            // would corrupt it if the upload fails.
-                            let tmp = self.tmp_path();
-                            if std::fs::copy(&cache, &tmp).is_ok()
-                                && set_path_len(&tmp, new_size).is_ok()
-                            {
-                                // Queue the truncation upload — it lands
-                                // asynchronously like any other write.
-                                if let Err(e) =
-                                    self.enqueue_upload_path(&tmp, Some(fid), ino)
-                                {
-                                    warn!("truncate upload failed: {e}");
-                                    let _ = std::fs::remove_file(&tmp);
-                                    reply.error(libc::EIO);
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(mt) = mtime {
-            let secs = time_or_now_unix(&mt);
-            // Apply to the backing file when we already have one locally —
-            // never trigger a download just to set an mtime.
-            let mut target: Option<PathBuf> = fh.and_then(|f| {
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .get(&f)
-                    .map(|h| h.path.clone())
+        // A size change on a remote file may download + copy the whole
+        // file — defer to a helper thread so the mount stays responsive.
+        // mtime/atime-only changes are cheap and stay on the dispatch
+        // thread.
+        if size.is_some() {
+            let fs = self.clone();
+            std::thread::spawn(move || match fs.do_setattr(ino, fh, size, mtime) {
+                Ok(attr) => reply.attr(&TTL, &attr),
+                Err(errno) => reply.error(errno),
             });
-            if target.is_none() {
-                target = match self.kind_of(ino) {
-                    Some(InoKind::LocalFile) => self
-                        .local_objs
-                        .lock()
-                        .unwrap()
-                        .get(&ino)
-                        .and_then(|o| match o {
-                            LocalObj::NewFile { cache, .. } => Some(cache.clone()),
-                        }),
-                    Some(InoKind::File(fid)) => {
-                        let p = self.cache_path_for(fid);
-                        p.exists().then_some(p)
-                    }
-                    _ => None,
-                };
-            }
-            if let Some(p) = target {
-                let _ = crate::sync::local::set_file_mtime(&p, secs);
-            }
-            // Reflect in the metadata stores so getattr reports it.
-            match self.kind_of(ino) {
-                Some(InoKind::File(fid)) => {
-                    let _ = self.db.execute(
-                        "UPDATE file SET mtime=?1 WHERE id=?2",
-                        rusqlite::params![secs, fid as i64],
-                    );
-                }
-                Some(InoKind::Folder(fid)) => {
-                    let _ = self.db.execute(
-                        "UPDATE folder SET mtime=?1 WHERE id=?2",
-                        rusqlite::params![secs, fid as i64],
-                    );
-                }
-                Some(InoKind::LocalFile) => {
-                    if let Some(LocalObj::NewFile { mtime: m, .. }) =
-                        self.local_objs.lock().unwrap().get_mut(&ino)
-                    {
-                        *m = secs;
-                    }
-                }
-                _ => {}
-            }
+            return;
         }
-        match self.attr_for(ino) {
-            Some(attr) => reply.attr(&TTL, &attr),
-            None => reply.error(libc::ENOENT),
+        match self.do_setattr(ino, fh, size, mtime) {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(errno) => reply.error(errno),
         }
     }
 
@@ -1325,52 +1576,17 @@ impl Filesystem for PcloudFs {
         }
     }
 
+    /// Unlink `name` under `parent`; returns an errno on failure.
+    /// Waits out in-flight uploads — callers on the dispatch thread
+    /// should defer this to a helper thread.
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         self.drain_fuse_done();
-        let Some(child) = self.lookup_child(parent, name) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        // A pending upload must land (or fail) before we delete —
-        // otherwise the remote file would be recreated after the delete.
-        self.wait_upload_for_ino(child);
-        match self.kind_of(child) {
-            Some(InoKind::File(fid)) => {
-                let result = (|| -> anyhow::Result<()> {
-                    let client = self.client()?;
-                    self.run_remote(client.delete_file(fid))??;
-                    self.db.execute("DELETE FROM file WHERE id=?1", &[&fid])?;
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    warn!("delete file failed: {e}");
-                    reply.error(libc::EIO);
-                    return;
-                }
-                self.file_inodes.lock().unwrap().remove(&fid);
-                let _ = std::fs::remove_file(self.cache_path_for(fid));
-            }
-            Some(InoKind::LocalFile) => {
-                if let Some(LocalObj::NewFile { cache, .. }) =
-                    self.local_objs.lock().unwrap().remove(&child)
-                {
-                    let _ = std::fs::remove_file(cache);
-                }
-            }
-            _ => {
-                reply.error(libc::EPERM);
-                return;
-            }
-        }
-        self.local_children
-            .lock()
-            .unwrap()
-            .entry(parent)
-            .or_default()
-            .retain(|(i, _, _)| *i != child);
-        self.ino_map.lock().unwrap().remove(&child);
-        crate::fs_event!("UNLINK", &name.to_string_lossy());
-        reply.ok();
+        let name = name.to_os_string();
+        let fs = self.clone();
+        std::thread::spawn(move || match fs.do_unlink(parent, &name) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        });
     }
 
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -1432,6 +1648,9 @@ impl Filesystem for PcloudFs {
         reply.ok();
     }
 
+    /// Rename `name` under `parent` to `newname` under `newparent`;
+    /// returns an errno on failure. Waits out in-flight uploads —
+    /// callers on the dispatch thread should defer to a helper thread.
     fn rename(
         &mut self,
         _req: &Request,
@@ -1442,208 +1661,30 @@ impl Filesystem for PcloudFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
-        if flags & !(libc::RENAME_NOREPLACE as u32) != 0 {
-            reply.error(libc::EINVAL);
-            return;
-        }
         self.drain_fuse_done();
-        let Some(child) = self.lookup_child(parent, name) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        // Wait out any in-flight upload so the rename applies to the
-        // promoted remote file (or the still-local object) — never to a
-        // stale pre-upload state.
-        self.wait_upload_for_ino(child);
-        let new_name = newname.to_string_lossy().to_string();
-        if let Some(existing) = self.lookup_child(newparent, newname) {
-            if existing == child {
-                reply.ok(); // rename onto itself — no-op
-                return;
-            }
-            if flags & libc::RENAME_NOREPLACE as u32 != 0 {
-                reply.error(libc::EEXIST);
-                return;
-            }
-            // POSIX rename replaces the destination — remove it first.
-            match self.destroy_inode(existing) {
-                Ok(()) => {
-                    self.local_children
-                        .lock()
-                        .unwrap()
-                        .entry(newparent)
-                        .or_default()
-                        .retain(|(i, _, _)| *i != existing);
-                    self.ino_map.lock().unwrap().remove(&existing);
-                }
-                Err(e) => {
-                    let errno = if e.to_string().contains("not empty") {
-                        libc::ENOTEMPTY
-                    } else {
-                        libc::EIO
-                    };
-                    reply.error(errno);
-                    return;
-                }
-            }
-        }
-        let new_parent_fid = match self.kind_of(newparent) {
-            Some(InoKind::Root) => 0,
-            Some(InoKind::Folder(f)) => f,
-            _ => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-        let is_dir = ino_is_dir(child);
-        let local = matches!(self.kind_of(child), Some(InoKind::LocalFile));
-        match self.kind_of(child) {
-            Some(kind @ (InoKind::File(_) | InoKind::Folder(_))) => {
-                if let Err(e) = self.rename_remote(
-                    kind,
-                    &new_name,
-                    new_parent_fid,
-                    flags & libc::RENAME_NOREPLACE as u32 != 0,
-                ) {
-                    warn!("rename failed: {e}");
-                    let errno = match e.downcast_ref::<crate::api::ApiError>() {
-                        Some(crate::api::ApiError::Api { code: 2004, .. }) => libc::EEXIST,
-                        _ => libc::EIO,
-                    };
-                    reply.error(errno);
-                    return;
-                }
-            }
-            Some(InoKind::LocalFile) => {
-                let mut objs = self.local_objs.lock().unwrap();
-                if let Some(obj) = objs.get_mut(&child) {
-                    match obj {
-                        LocalObj::NewFile {
-                            name,
-                            parent_folderid,
-                            ..
-                        } => {
-                            *name = new_name.clone();
-                            *parent_folderid = new_parent_fid;
-                        }
-                    }
-                }
-            }
-            _ => {
-                reply.error(libc::EXDEV);
-                return;
-            }
-        }
-        if local {
-            let mut children = self.local_children.lock().unwrap();
-            children
-                .entry(parent)
-                .or_default()
-                .retain(|(i, _, _)| *i != child);
-            children
-                .entry(newparent)
-                .or_default()
-                .push((child, new_name, is_dir));
-        }
-        crate::fs_event!(
-            "RENAME",
-            &format!("{} -> {}", name.to_string_lossy(), newname.to_string_lossy())
-        );
-        reply.ok();
+        let name = name.to_os_string();
+        let newname = newname.to_os_string();
+        let fs = self.clone();
+        std::thread::spawn(move || match fs.do_rename(parent, &name, newparent, &newname, flags) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        });
     }
 
+    /// Open a file and return its handle number, or an errno.
+    /// Runs the (potentially slow) cache staging/download — callers on
+    /// the FUSE dispatch thread should defer this to a helper thread.
     fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
         self.drain_fuse_done();
-        const O_TRUNC: i32 = 0o1000;
-        let write = flags & 0b11 != 0; // O_WRONLY|O_RDWR low bits
-        let trunc = flags & O_TRUNC != 0;
-
-        if ino_is_dir(ino) {
-            reply.error(libc::EISDIR);
-            return;
-        }
-        let kind = match self.kind_of(ino) {
-            Some(k) => k,
-            None => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-        let (path, remote_fileid) = match kind {
-            InoKind::File(fid) => {
-                if write {
-                    // Stage ALL write opens in a tmp file — never mutate the
-                    // shared cache in place. A failed upload or crash would
-                    // otherwise leave the cache corrupt while the remote is
-                    // unchanged, and reads would serve bad data forever.
-                    let p = self.tmp_path();
-                    let staged = if trunc {
-                        std::fs::File::create(&p).is_ok()
-                    } else {
-                        match self.ensure_cached(fid) {
-                            Some(cache) => std::fs::copy(&cache, &p).is_ok(),
-                            None => false,
-                        }
-                    };
-                    if !staged {
-                        reply.error(libc::EIO);
-                        return;
-                    }
-                    (p, Some(fid))
-                } else {
-                    let cache = match self.ensure_cached(fid) {
-                        Some(p) => p,
-                        None => {
-                            reply.error(libc::EIO);
-                            return;
-                        }
-                    };
-                    (cache, Some(fid))
-                }
-            }
-            InoKind::LocalFile => {
-                let cache = match self.local_objs.lock().unwrap().get(&ino) {
-                    Some(LocalObj::NewFile { cache, .. }) => cache.clone(),
-                    _ => {
-                        reply.error(libc::ENOENT);
-                        return;
-                    }
-                };
-                (cache, None)
-            }
-            _ => {
-                reply.error(libc::ENOENT);
-                return;
-            }
-        };
-        if trunc {
-            let _ = set_path_len(&path, 0);
-        }
-        // For write opens ensure the file exists.
-        if write {
-            if let Err(e) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-            {
-                warn!("open {}: {}", path.display(), e);
-                reply.error(libc::EIO);
-                return;
-            }
-        }
-        let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.handles.lock().unwrap().insert(
-            fh,
-            Handle {
-                path,
-                remote_fileid,
-                dirty: write && trunc,
-                upload_error: None,
-            },
-        );
-        reply.opened(fh, 0);
+        // Opening a remote file may require a full download + staging
+        // copy (hundreds of MB) — far too slow for the single dispatch
+        // thread. The reply sender is Send + 'static, so a helper thread
+        // does the work and replies when done.
+        let fs = self.clone();
+        std::thread::spawn(move || match fs.do_open(ino, flags) {
+            Ok(fh) => reply.opened(fh, 0),
+            Err(errno) => reply.error(errno),
+        });
     }
 
     fn read(
