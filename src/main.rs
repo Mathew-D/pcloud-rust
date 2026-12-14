@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, IsTerminal};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use pcloudrs::settings::{Config, SyncType};
 use pcloudrs::{info, log, paths};
 
@@ -182,13 +182,25 @@ fn build_config(cli: &Cli) -> Config {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command()
+        .version(concat!(
+            env!("CARGO_PKG_VERSION"),
+            " (",
+            env!("PCLOUDRS_BUILD"),
+            ")"
+        ))
+        .get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let cfg = build_config(&cli);
     log::init(
         log::Level::parse(&cfg.log_level).unwrap_or(log::Level::Info),
         cfg.log_path.clone(),
     );
-    info!("pcloudrs starting (pid {})", std::process::id());
+    info!(
+        "pcloudrs {} starting (pid {})",
+        env!("PCLOUDRS_BUILD"),
+        std::process::id()
+    );
 
     if let Some(dir) = paths::pcloud_dir() {
         info!("using {}", dir.display());

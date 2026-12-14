@@ -178,6 +178,9 @@ fn print_result(cmd: &str, data: &serde_json::Value) {
             let st = data["status"].as_str().unwrap_or("unknown");
             let pending = data["pending"].as_u64().unwrap_or(0);
             println!("status: {} ({} pending)", st, pending);
+            if let Some(v) = data["version"].as_str() {
+                println!("version: {}", v);
+            }
             let total = data["totalsize"].as_u64().unwrap_or(0);
             if total > 0 {
                 let used = data["usedspace"].as_u64().unwrap_or(0);

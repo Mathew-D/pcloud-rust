@@ -91,6 +91,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                 "status": st.as_str(),
                 "pending": pending,
                 "mounted": mounted,
+                "version": env!("PCLOUDRS_BUILD"),
                 "usedspace": used,
                 "totalsize": total,
                 "freespace": free,
