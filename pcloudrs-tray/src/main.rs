@@ -26,6 +26,10 @@ struct TrayState {
     /// raw status word for status()/coloring
     status_word: String,
     mounted: bool,
+    /// Account quota in bytes (0 = unknown).
+    used: u64,
+    total: u64,
+    free: u64,
 }
 
 impl Default for TrayState {
@@ -34,6 +38,9 @@ impl Default for TrayState {
             status_text: "starting…".into(),
             status_word: "unknown".into(),
             mounted: false,
+            used: 0,
+            total: 0,
+            free: 0,
         }
     }
 }
@@ -72,13 +79,30 @@ impl Tray for TrayState {
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        vec![
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![
             StandardItem {
                 label: self.status_text.clone(),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
+        ];
+        if self.total > 0 {
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Storage: {} / {} used ({} free)",
+                        human_bytes(self.used),
+                        human_bytes(self.total),
+                        human_bytes(self.free)
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend(vec![
             MenuItem::Separator,
             StandardItem {
                 label: "Open Mount".into(),
@@ -135,7 +159,8 @@ impl Tray for TrayState {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 
@@ -474,7 +499,7 @@ fn tfa_prompt_loop(rt: &tokio::runtime::Runtime, max: u32) {
 // status poller
 // ---------------------------------------------------------------------
 
-fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
+fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -492,7 +517,7 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
 
         if !pcloudrs::rpc::client::daemon_running() {
             ensure_daemon(&mut last_spawn, &mut next_login_prompt);
-            let _ = tx.send(("starting".into(), "starting daemon…".into(), false));
+            let _ = tx.send(("starting".into(), "starting daemon…".into(), false, 0, 0, 0));
             prev_word.clear();
             auth_prompted = false;
             std::thread::sleep(Duration::from_secs(2));
@@ -506,13 +531,17 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
                 let mounted = v["mounted"].as_bool().unwrap_or(false);
                 let used = v["usedspace"].as_u64().unwrap_or(0);
                 let total = v["totalsize"].as_u64().unwrap_or(0);
-                let text = format_status_text(&word, pending, mounted, used, total);
-                (word, text, mounted)
+                let free = v["freespace"].as_u64().unwrap_or(0);
+                let text = format_status_text(&word, pending, mounted);
+                (word, text, mounted, used, total, free)
             }
             Err(error) => (
                 "unknown".into(),
                 format!("status unavailable: {error:#}"),
                 false,
+                0,
+                0,
+                0,
             ),
         };
 
@@ -535,14 +564,9 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
     }
 }
 
-fn format_status_text(word: &str, pending: u64, mounted: bool, used: u64, total: u64) -> String {
+fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
-    let mut text = format!("{} ({}, {} pending", word, mount_text, pending);
-    if total > 0 {
-        text.push_str(&format!(", {} / {}", human_bytes(used), human_bytes(total)));
-    }
-    text.push(')');
-    text
+    format!("{} ({}, {} pending)", word, mount_text, pending)
 }
 
 fn human_bytes(n: u64) -> String {
@@ -631,14 +655,17 @@ fn main() {
     let tray = TrayState::default();
     let handle = tray.spawn().expect("failed to register tray icon");
 
-    let (tx, rx) = mpsc::channel::<(String, String, bool)>();
+    let (tx, rx) = mpsc::channel::<(String, String, bool, u64, u64, u64)>();
     std::thread::spawn(move || status_loop(tx));
 
-    while let Ok((word, text, mounted)) = rx.recv() {
+    while let Ok((word, text, mounted, used, total, free)) = rx.recv() {
         handle.update(|t: &mut TrayState| {
             t.status_word = word.clone();
             t.status_text = text.clone();
             t.mounted = mounted;
+            t.used = used;
+            t.total = total;
+            t.free = free;
         });
     }
 }
@@ -661,12 +688,12 @@ mod tests {
     #[test]
     fn tray_status_reports_mount_state_and_icons_distinguish_unhealthy_state() {
         assert_eq!(
-            format_status_text("connected", 3, true, 0, 0),
+            format_status_text("connected", 3, true),
             "connected (mounted, 3 pending)"
         );
         assert_eq!(
-            format_status_text("connected", 0, false, 5 << 30, 500 << 30),
-            "connected (not mounted, 0 pending, 5.0 GiB / 500.0 GiB)"
+            format_status_text("connected", 0, false),
+            "connected (not mounted, 0 pending)"
         );
 
         let icon = |status_word: &str, mounted| {
