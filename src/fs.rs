@@ -1701,23 +1701,25 @@ impl Filesystem for PcloudFs {
                     reply.error(libc::EIO);
                     return;
                 }
-                // The staging tmp is redundant once uploaded — but only
-                // delete it when no other handle/local obj still uses it
-                // (dup opens of one local file share the staging path).
-                let tmp_dir = self.cache_root.join("tmp");
-                if h.path.starts_with(&tmp_dir) {
-                    let referenced = self
-                        .handles
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .any(|o| o.path == h.path)
-                        || self.local_objs.lock().unwrap().values().any(|o| {
-                            matches!(o, LocalObj::NewFile { cache, .. } if *cache == h.path)
-                        });
-                    if !referenced {
-                        let _ = std::fs::remove_file(&h.path);
-                    }
+            }
+            // The staging tmp is redundant once the handle is gone — the
+            // upload already happened at flush/fsync or above. Delete it
+            // when no other handle/local obj still uses it (dup opens of
+            // one local file share the staging path). Restrict to tmp/ so
+            // we never remove a live cache file.
+            let tmp_dir = self.cache_root.join("tmp");
+            if h.path.starts_with(&tmp_dir) {
+                let referenced = self
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|o| o.path == h.path)
+                    || self.local_objs.lock().unwrap().values().any(|o| {
+                        matches!(o, LocalObj::NewFile { cache, .. } if *cache == h.path)
+                    });
+                if !referenced {
+                    let _ = std::fs::remove_file(&h.path);
                 }
             }
         }
