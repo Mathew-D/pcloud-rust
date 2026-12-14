@@ -354,6 +354,116 @@ impl Client {
         self.upload_file_inner(folderid, name, data, mtime, ctime, false).await
     }
 
+    /// Upload a file from disk as a streamed multipart body — does not buffer
+    /// the whole file in memory. `path` must exist for the duration of the call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_file_path(
+        &self,
+        folderid: u64,
+        name: &str,
+        path: &std::path::Path,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+        no_overwrite: bool,
+    ) -> Result<Metadata> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(path).await?;
+        let size = file.metadata().await?.len();
+        const CHUNK: usize = 1024 * 1024;
+        // Multipart envelope built by hand so the body can stream.
+        let safe_name = name.replace('"', "'").replace('\\', "_");
+        let boundary = format!(
+            "----pcloudrs{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        );
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let head_len = head.len() as u64;
+        let tail_len = tail.len() as u64;
+
+        let head_stream = futures_util::stream::once(async move {
+            Ok::<_, std::io::Error>(head.into_bytes())
+        });
+        let file_stream = futures_util::stream::unfold(file, |mut f| async move {
+            let mut buf = vec![0u8; CHUNK];
+            match f.read(&mut buf).await {
+                Ok(0) | Err(_) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(buf), f))
+                }
+            }
+        });
+        let tail_stream = futures_util::stream::once(async move {
+            Ok::<_, std::io::Error>(tail.into_bytes())
+        });
+        let stream = head_stream.chain(file_stream).chain(tail_stream);
+        let body = reqwest::Body::wrap_stream(stream);
+
+        let mut params: Vec<(&str, String)> = vec![
+            ("timeformat", "timestamp".into()),
+            ("folderid", folderid.to_string()),
+            ("filename", name.to_string()),
+            ("nopartial", "1".into()),
+        ];
+        if no_overwrite {
+            params.push(("renameifexists", "1".into()));
+        }
+        if let Some(m) = mtime {
+            params.push(("mtime", m.to_string()));
+            if let Some(c) = ctime {
+                params.push(("ctime", c.to_string()));
+            }
+        }
+        let url = format!("{}/uploadfile", self.base);
+        let mut req = self
+            .http
+            .post(&url)
+            .query(&params)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header(
+                reqwest::header::CONTENT_LENGTH,
+                (head_len + size + tail_len).to_string(),
+            )
+            .body(body);
+        if let Some(a) = &self.auth {
+            req = req.query(&[("auth", a.as_str())]);
+        }
+        let resp = req.send().await?;
+        let text = resp.text().await?;
+        let v: Value = serde_json::from_str(&text).map_err(ApiError::Decode)?;
+        let result = v.get("result").and_then(|r| r.as_i64()).unwrap_or(-1);
+        if result != 0 {
+            return Err(ApiError::Api {
+                code: result,
+                message: v
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("upload failed")
+                    .to_string(),
+            });
+        }
+        if let Some(Value::Array(md)) = v.get("metadata") {
+            if let Some(first) = md.first() {
+                return serde_json::from_value(first.clone()).map_err(ApiError::Decode);
+            }
+        }
+        Err(ApiError::Api {
+            code: -1,
+            message: "uploadfile returned no metadata".into(),
+        })
+    }
+
     /// Upload without overwriting an existing file; the returned name may differ.
     pub async fn upload_file_no_overwrite(
         &self,

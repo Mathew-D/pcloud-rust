@@ -72,17 +72,47 @@ pcloudrs -u you@example.com -p -f          # foreground, asks password
 pcloudrs -d                                # daemonize (uses saved creds)
 pcloudrs cmd status                        # RPC: status|pending|sync …|tfa|auth|finalize
 pcloudrs cmd finalize                      # graceful stop + unmount
+
+# Sync folders
+pcloudrs sync add ~/Documents /Documents    # two-way sync
+pcloudrs sync add ~/Photos --type upload    # upload-only
+pcloudrs sync add ~/Mirror --type download  # download-only
+pcloudrs sync list
 ```
 
-Data lives in `~/.pcloud/` (`data.db`, `debug.log`, `prpc.sock`) — the same
-locations the original C client used, so an existing `data.db` is reused
-as-is.
+`sync add` accepts `--type sync|upload|download` per folder (overrides the
+daemon-wide `--sync-type`). When a daemon is running the command is forwarded
+over RPC, so the per-folder type still applies.
+
+Data lives in `~/.pcloud/` (`data.db`, `debug.log`, `prpc.sock`,
+`fs-events.log`) — the same locations the original C client used, so an
+existing `data.db` is reused as-is. See LOG-MANAGEMENT.md for log levels,
+the `--fs-event-log` filesystem-events log, `--cache-size`, and SIGUSR2
+log-reopen for logrotate.
+
+## Sync semantics
+
+- Remote creates/modifies download into the local tree; local creates/edits
+  upload. Deletes and renames/moves propagate in both directions for
+  `sync`-type folders (upload-only and download-only folders propagate in
+  their single direction).
+- **Conflicts:** if a file is modified both locally and remotely, the local
+  version wins — the remote change is not applied and the local file uploads.
+- Deletion propagation is conservative: a remote delete only fires when the
+  scanner actually saw the parent directory, so unreadable or transiently
+  missing paths can't cause spurious remote deletes.
+- Downloads set the local mtime to the remote mtime, so a freshly synced file
+  isn't immediately re-uploaded.
+- File content is cached under `~/.pcloud/Cache/fs/` and evicted LRU-style
+  past `--cache-size` (see LOG-MANAGEMENT.md).
 
 ## Authentication
 
 - Stored auth token in `data.db` is tried first (survives restarts)
 - Password login goes through the JSON API, falling back to the binary
-  protocol (`binapi`) which handles region relocation and 2FA
+  protocol (`binapi`) which handles 2FA and reports the account's regional
+  API host (e.g. `eapi.pcloud.com` for EU accounts) — the region is learned
+  automatically and reused on later logins
 - 2FA codes can be supplied via `-t`, `PCLOUD_TFA_CODE`, `pcloudrs cmd tfa`,
   or the tray's automatic zenity prompt
 - `cmd auth`/`authsave` re-authenticates a running daemon; `authsave`

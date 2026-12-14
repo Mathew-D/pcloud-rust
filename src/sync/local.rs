@@ -308,6 +308,54 @@ pub fn remove_local_dir_tree(db: &Db, localfolder_id: i64) -> rusqlite::Result<(
     Ok(())
 }
 
+/// Set a file's mtime (atime left unchanged). Used after downloads so the
+/// scanner doesn't see a phantom local modification and re-upload.
+pub fn set_file_mtime(path: &Path, mtime: i64) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: mtime,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: c_path is a valid NUL-terminated path; times is a valid
+    // two-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Update a localfolder row's parent/name/mtime after a remote move/rename.
+pub fn update_local_dir(
+    db: &Db,
+    lfid: i64,
+    new_parent_lfid: i64,
+    name: &str,
+    mtime: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE localfolder SET localparentfolderid=?1, name=?2, mtime=?3 WHERE id=?4",
+        rusqlite::params![new_parent_lfid, name, mtime, lfid],
+    )?;
+    Ok(())
+}
+
 /// Find the localfolder id for (syncid, name) under parent; None if absent.
 pub fn find_local_dir(
     db: &Db,

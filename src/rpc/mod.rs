@@ -9,7 +9,8 @@
 //! ```
 //!
 //! `args` is an optional free-form string whose meaning depends on `cmd`
-//! (e.g. `sync_add` takes `"/local/path,remote-folder-id-or-path"`).
+//! (e.g. `sync_add` takes a JSON spec `{"local","remote","type"}`;
+//! legacy `"local,remote"` is still accepted).
 
 pub mod client;
 pub mod server;

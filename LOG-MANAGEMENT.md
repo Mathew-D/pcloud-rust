@@ -54,13 +54,17 @@ Enable a separate log containing only filesystem events:
 pcloudrs -u user@example.com -d --fs-event-log ~/.pcloud/fs-events.log
 ```
 
-Event format: `<timestamp> <event_type> <path>`
+Event format: `<unix_timestamp> <EVENT_TYPE> <path>`
+
+Logged events: `CREATE`, `MKDIR`, `UNLINK`, `RMDIR`, `RENAME` (logged as
+`old -> new`).
 
 Example events:
 ```
-Wed, 12 Nov 2025 05:24:23.032 +0000 file deleted /tmp/xxx
-Wed, 12 Nov 2025 05:24:47.861 +0000 folder moved /tmp/test2 -> /tmp/test3
-Wed, 12 Nov 2025 05:25:10.445 +0000 file created /tmp/newfile.txt
+1763008263 CREATE /tmp/newfile.txt
+1763008307 RENAME /tmp/test2 -> /tmp/test3
+1763008485 UNLINK /tmp/xxx
+1763008510 RMDIR /tmp/olddir
 ```
 
 ## Log Rotation
@@ -109,13 +113,14 @@ crontab -e
 mv ~/.pcloud/debug.log ~/.pcloud/debug.log.old
 mv ~/.pcloud/fs-events.log ~/.pcloud/fs-events.log.old
 
-# Signal pcloudrs to reopen logs
+# Signal pcloudrs to reopen logs (both debug.log and fs-events.log)
 pkill -SIGUSR2 pcloudrs
 ```
 
 ## Cache Management
 
-Configure cache size (default 5GB):
+Configure cache size in GB (bare daemon default: 1GB; the tray/GUI config
+defaults to 5GB):
 
 ```bash
 # Set to 10GB
@@ -124,6 +129,12 @@ pcloudrs -u user@example.com -d --cache-size 10
 # Set to 1GB for limited storage
 pcloudrs -u user@example.com -d --cache-size 1
 ```
+
+The FUSE cache lives in `~/.pcloud/Cache/fs/`. When it exceeds the configured
+size, `pcloudrs` evicts the least-recently-used cached files down to ~90% of
+the limit (checked at most once a minute; files with open handles are never
+evicted). Stale temporary files from interrupted writes are removed after
+one day. `0` disables the limit.
 
 Check cache usage:
 

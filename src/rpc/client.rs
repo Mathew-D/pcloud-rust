@@ -119,16 +119,21 @@ pub fn parse_command(line: &str) -> anyhow::Result<(String, Option<String>)> {
                 "pause" => Ok(("sync_pause".into(), None)),
                 "resume" => Ok(("sync_resume".into(), None)),
                 "add" => {
-                    // args: <local> [remote]  →  "local,remote"
+                    // args: <local> [remote]  →  JSON spec (comma-safe)
                     let args: Vec<&str> = rest[1..].to_vec();
                     if args.is_empty() {
                         anyhow::bail!("usage: sync add <local> [remote]");
                     }
-                    let mut spec = args[0].to_string();
-                    if args.len() > 1 {
-                        spec.push(',');
-                        spec.push_str(&args[1..].join(" "));
-                    }
+                    let remote = if args.len() > 1 {
+                        Some(args[1..].join(" "))
+                    } else {
+                        None
+                    };
+                    let spec = serde_json::json!({
+                        "local": args[0],
+                        "remote": remote,
+                    })
+                    .to_string();
                     Ok(("sync_add".into(), Some(spec)))
                 }
                 "remove" | "rm" | "stop" => {

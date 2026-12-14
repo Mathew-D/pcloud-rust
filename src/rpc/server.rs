@@ -26,6 +26,11 @@ pub async fn serve(state: Arc<RpcState>) -> anyhow::Result<()> {
     let path = crate::paths::rpc_sock_path()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve ~/.pcloud/prpc.sock"))?;
     if path.exists() {
+        // A live daemon owns the socket — refuse to steal it. A stale file
+        // left by a dead daemon is safe to remove.
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            anyhow::bail!("pcloudrs is already running");
+        }
         let _ = std::fs::remove_file(&path);
     }
     let listener = UnixListener::bind(&path)?;
@@ -138,9 +143,15 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
             Reply::err("crypto folders are not supported in this build")
         }
         "finalize" | "shutdown" => {
+            let mount_point = state.mount_point.clone();
             // Reply first, then exit the daemon.
-            tokio::spawn(async {
+            tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // process::exit skips destructors, so unmount FUSE explicitly
+                // — otherwise the mountpoint is left stale.
+                if let Some(mp) = mount_point {
+                    unmount_fuse(&mp);
+                }
                 if let Some(p) = crate::paths::pid_path() {
                     let _ = std::fs::remove_file(p);
                 }
@@ -149,6 +160,25 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
             Reply::ok_msg("bye")
         }
         other => Reply::err(format!("unknown command: {}", other)),
+    }
+}
+
+/// Ask fusermount to lazily unmount `mp` (best effort — the daemon exits
+/// right after; a missed unmount leaves a stale mount entry behind).
+fn unmount_fuse(mp: &Path) {
+    for prog in ["fusermount3", "fusermount"] {
+        let ok = std::process::Command::new(prog)
+            .args(["-u", "-z"])
+            .arg(mp)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return;
+        }
     }
 }
 

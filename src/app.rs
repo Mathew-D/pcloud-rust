@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::db::Db;
 use crate::rpc::{self, server::RpcState};
-use crate::settings::{Config, Flags};
+use crate::settings::{Config, Flags, SyncType};
 use crate::sync::engine::Engine;
 use crate::{info, warn};
 
@@ -14,6 +14,12 @@ pub async fn run(cfg: &Config) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("cannot resolve ~/.pcloud/data.db"))?;
     let db = Arc::new(Db::open(&db_path)?);
     info!("opened database {}", db_path.display());
+
+    // Record our pid so tools/GUI can find the daemon (covers -f too —
+    // daemonize() writes it for the forked path).
+    if let Some(p) = crate::paths::pid_path() {
+        let _ = std::fs::write(&p, std::process::id().to_string());
+    }
 
     let flags = Arc::new(Flags::default());
     let engine = Arc::new(Engine::new(cfg.clone(), db.clone(), flags.clone()));
@@ -138,16 +144,20 @@ fn open_db() -> anyhow::Result<Arc<Db>> {
     Ok(Arc::new(Db::open(&db_path)?))
 }
 
-/// `pcloudrs sync add <local> [remote]`.
+/// `pcloudrs sync add <local> [remote] [--type sync|upload|download]`.
 pub async fn sync_add(
     cfg: &Config,
     local: &std::path::Path,
     remote: Option<&str>,
+    sync_type: Option<SyncType>,
 ) -> anyhow::Result<()> {
-    let spec = match remote {
-        Some(r) => format!("{},{}", local.display(), r),
-        None => local.display().to_string(),
-    };
+    // JSON spec — safe for commas in paths; carries the per-folder type.
+    let spec = serde_json::json!({
+        "local": local.display().to_string(),
+        "remote": remote,
+        "type": sync_type.map(|t| t.as_str()),
+    })
+    .to_string();
     // If a daemon is running, forward to it.
     if crate::rpc::client::daemon_running() {
         match crate::rpc::client::call("sync_add", Some(&spec)).await {

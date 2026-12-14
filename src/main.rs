@@ -39,7 +39,7 @@ struct Cli {
     crypto: bool,
 
     /// Use account password as crypto password.
-    #[arg(short = 'y', long = "pass-as-crypto")]
+    #[arg(long = "pass-as-crypto")]
     pass_as_crypto: bool,
 
     /// Run as a background daemon.
@@ -144,6 +144,9 @@ enum SyncAction {
         local: std::path::PathBuf,
         /// Remote path in pCloud (default: folder id 0 / same name).
         remote: Option<String>,
+        /// Sync type for this folder: sync|upload|download.
+        #[arg(long = "type", value_parser = ["sync", "upload", "download"])]
+        sync_type: Option<String>,
     },
     /// Remove a sync folder.
     Remove {
@@ -347,8 +350,13 @@ fn run_command(cli: Cli, cfg: Config) -> anyhow::Result<()> {
                 pcloudrs::rpc::client::send_command_line(&words.join(" ")).await
             }
             Some(Commands::Sync { action }) => match action {
-                SyncAction::Add { local, remote } => {
-                    pcloudrs::app::sync_add(&cfg, &local, remote.as_deref()).await
+                SyncAction::Add {
+                    local,
+                    remote,
+                    sync_type,
+                } => {
+                    let st = sync_type.as_deref().and_then(SyncType::parse);
+                    pcloudrs::app::sync_add(&cfg, &local, remote.as_deref(), st).await
                 }
                 SyncAction::Remove { target } => {
                     pcloudrs::app::sync_remove(&cfg, &target).await

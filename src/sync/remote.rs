@@ -168,6 +168,16 @@ pub fn resolve_folder(idx: &RemoteIndex, path: &str) -> Option<u64> {
     Some(current)
 }
 
+/// Normalize a binapi `apiserver` value into a JSON API base URL.
+pub fn api_base_url(apiserver: &str) -> String {
+    let s = apiserver.trim().trim_end_matches('/');
+    if s.starts_with("http://") || s.starts_with("https://") {
+        s.to_string()
+    } else {
+        format!("https://{}", s)
+    }
+}
+
 /// Error helper for API calls in sync code.
 pub fn api_err(e: ApiError) -> String {
     e.to_string()
@@ -196,7 +206,19 @@ pub async fn authenticate(
     cfg: &Config,
     db: &Db,
 ) -> std::result::Result<AuthResult, String> {
-    let c = Client::new(&cfg.api_base)
+    // Prefer an explicit PCLOUD_API_BASE; otherwise reuse the regional API
+    // host learned from a previous binapi login (EU accounts live on
+    // eapi.pcloud.com).
+    let base = if std::env::var_os("PCLOUD_API_BASE").is_some() {
+        cfg.api_base.clone()
+    } else {
+        db.get_setting("apibase")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.api_base.clone())
+    };
+    let c = Client::new(&base)
         .map_err(|e| format!("api client: {}", e))?;
 
     // 1. Stored auth token.
@@ -275,16 +297,26 @@ pub async fn authenticate(
     // 3. binapi digest login — the only path that supports 2FA.
     let dev = crate::binapi::DeviceInfo::load_or_create(db);
     match crate::binapi::login(&dev, &user, &pass).await {
-        Ok(crate::binapi::AuthOutcome::Success { auth, userid }) => {
+        Ok(crate::binapi::AuthOutcome::Success {
+            auth,
+            userid,
+            apiserver,
+        }) => {
             let _ = db.set_setting("auth", &auth);
             let _ = db.set_setting("userid", &userid.to_string());
             if cfg.save_password {
                 let _ = db.set_setting("password", &pass);
                 let _ = db.set_setting("savepassword", "1");
             }
-            // Verify the binapi token works on the JSON API.
+            // Verify the binapi token works on the JSON API — pointed at the
+            // account's regional API host when the server reports one.
             let mut tc = c.clone();
             tc.set_auth(Some(auth));
+            if let Some(api) = apiserver.as_deref() {
+                let base = api_base_url(api);
+                let _ = db.set_setting("apibase", &base);
+                tc.set_base(&base);
+            }
             match tc.userinfo(None, None, None).await {
                 Ok(r) if r.result == 0 => {
                     crate::info!("authenticated via binapi (token works on json api)");

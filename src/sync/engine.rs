@@ -45,6 +45,14 @@ async fn prompt_tfa_code() -> Option<String> {
     .flatten()
 }
 
+/// Result of checking whether a path the scanner should have seen still
+/// exists on disk.
+enum LocalPathState {
+    Exists,
+    Missing,
+    Unknown,
+}
+
 /// A queued remote→local download.
 #[derive(Clone)]
 struct DownloadJob {
@@ -144,10 +152,9 @@ impl Engine {
         self.pending.load(Ordering::Relaxed)
     }
 
-    fn recount_pending(&self) {
-        // Called from sync contexts; approximate with current queue sizes.
-        let dl = self.pending_downloads.try_read().map(|m| m.len()).unwrap_or(0);
-        let ul = self.pending_uploads.try_read().map(|m| m.len()).unwrap_or(0);
+    async fn recount_pending(&self) {
+        let dl = self.pending_downloads.read().await.len();
+        let ul = self.pending_uploads.read().await.len();
         self.pending.store((dl + ul) as u64, Ordering::Relaxed);
     }
 
@@ -276,6 +283,11 @@ impl Engine {
         Ok(())
     }
 
+    /// The startup configuration (read-only view for subsystems like FUSE).
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.notify_waiters();
     }
@@ -285,6 +297,7 @@ impl Engine {
         info!("performing initial remote listing");
         let mut stack = vec![0u64];
         let mut count = 0u64;
+        let mut failed = false;
         while let Some(fid) = stack.pop() {
             match client.list_folder(Some(fid), false).await {
                 Ok(items) => {
@@ -302,16 +315,23 @@ impl Engine {
                 }
                 Err(e) => {
                     warn!("listfolder {} failed: {}", fid, e);
+                    failed = true;
                 }
             }
             if count > 500_000 {
                 warn!("initial listing truncated at 500k entries");
+                failed = true;
                 break;
             }
         }
-        // Get current diffid (omitting diffid param returns latest).
-        if let Ok(d) = client.diff(u64::MAX, 1, false).await {
-            let _ = self.db.set_setting_uint("diffid", d.diffid);
+        // Only checkpoint the diffid when the listing was complete — otherwise
+        // folders we failed to list would stay invisible until their next
+        // diff event.
+        if !failed {
+            // Get current diffid (omitting diffid param returns latest).
+            if let Ok(d) = client.diff(u64::MAX, 1, false).await {
+                let _ = self.db.set_setting_uint("diffid", d.diffid);
+            }
         }
         info!("initial listing complete: {} entries", count);
     }
@@ -490,12 +510,23 @@ impl Engine {
                 continue;
             }
             // Compute destination path.
-            let Some((localdir, _lfid)) =
+            let Some((localdir, lfid)) =
                 self.sync_dir_path(sf, parent, root).await
             else {
                 continue;
             };
             let dest = localdir.join(&name);
+            // Conflict check: if a local file occupies `dest` and its
+            // on-disk state differs from the recorded sync state, the user
+            // edited it locally — don't clobber it with a download. The
+            // local scanner will queue an upload instead.
+            if self.local_file_locally_modified(sf, lfid, &name, &dest) {
+                info!(
+                    "local/remote conflict on {} — keeping local version",
+                    dest.display()
+                );
+                continue;
+            }
             let mut map = self.pending_downloads.write().await;
             map.entry(fid).or_insert(DownloadJob {
                 fileid: fid,
@@ -507,7 +538,7 @@ impl Engine {
                 mtime,
             });
         }
-        self.recount_pending();
+        self.recount_pending().await;
     }
 
     /// Remote delete: propagate to local copies for download/sync types.
@@ -545,53 +576,136 @@ impl Engine {
 
     /// Remote move/rename: update local path if we can resolve it.
     async fn on_remote_move(&self, md: &Metadata, folders: &[local::SyncFolderRow]) {
-        // Metadata reflects the NEW location. Find the localfile row by fileid
-        // and move the local file.
-        if md.is_folder() {
-            return; // folder moves are rarer; cache rows already updated
-        }
-        let (Some(fid), Some(parent)) = (md.file_id(), md.parentfolderid) else {
+        // Metadata reflects the NEW location.
+        let (Some(fid), Some(parent)) = (md.file_id().or(md.folder_id()), md.parentfolderid)
+        else {
             return;
         };
         let name = md.name.clone().unwrap_or_default();
+        let mtime = md.modified.unwrap_or(0);
         for sf in folders {
             let st = Self::sync_type_of(sf);
             if st == SyncType::Upload {
                 continue;
             }
             let Some(root) = sf.folderid else { continue };
-            if !self.folder_is_within(parent, root).await {
-                continue;
-            }
-            // Find existing localfile row by fileid in this sync.
-            if let Some((_lfid, old_parent_lfid, old_name)) =
-                self.find_local_file_by_fileid(sf.id, fid)
-            {
-                // Move local file to new location.
-                if let Some((newdir, new_lfid)) =
-                    self.sync_dir_path(sf, parent, root).await
+            if md.is_folder() {
+                if fid == root {
+                    continue; // the sync root itself moved — leave it alone
+                }
+                self.on_remote_folder_move(sf, fid, parent, root, &name, mtime)
+                    .await;
+            } else if self.folder_is_within(parent, root).await {
+                // Find existing localfile row by fileid in this sync.
+                if let Some((_lfid, old_parent_lfid, old_name)) =
+                    self.find_local_file_by_fileid(sf.id, fid)
                 {
-                    let newpath = newdir.join(&name);
-                    // Find old path via old parent chain — approximate: search
-                    // localfolder rows for old parent.
-                    if let Some(oldpath) = self.local_path_for(sf, old_parent_lfid, &old_name) {
+                    // Move local file to new location.
+                    if let Some((newdir, new_lfid)) =
+                        self.sync_dir_path(sf, parent, root).await
+                    {
+                        let newpath = newdir.join(&name);
+                        // Find old path via old parent chain.
+                        if let Some(oldpath) =
+                            self.local_path_for(sf, old_parent_lfid, &old_name)
+                        {
+                            if oldpath != newpath {
+                                if let Some(par) = newpath.parent() {
+                                    let _ = std::fs::create_dir_all(par);
+                                }
+                                let _ = std::fs::rename(&oldpath, &newpath);
+                            }
+                            // Update localfile row name/parent.
+                            let _ = self.db.execute(
+                                "UPDATE localfile SET localparentfolderid=?1, name=?2 WHERE syncid=?3 AND fileid=?4",
+                                rusqlite::params![new_lfid, name, sf.id, fid as i64],
+                            );
+                        }
+                    }
+                } else {
+                    // Unknown file — treat as new.
+                    self.on_remote_file_event(md, folders).await;
+                }
+            } else {
+                // File moved out of this sync's scope — drop the local copy.
+                self.remove_local_file_by_fileid(sf, fid).await;
+            }
+        }
+    }
+
+    /// Remove the local copy + localfile row for a fileid (used when a remote
+    /// move takes a file out of the sync's scope, where the new parent can't
+    /// be resolved to a local dir).
+    async fn remove_local_file_by_fileid(&self, sf: &local::SyncFolderRow, fid: u64) {
+        // Returns (localfile id, parent localfolder id, name).
+        if let Some((_id, parent_lfid, name)) = self.find_local_file_by_fileid(sf.id, fid) {
+            if let Some(oldpath) = self.local_path_for(sf, parent_lfid, &name) {
+                let _ = std::fs::remove_file(&oldpath);
+            }
+            let _ = local::remove_local_file(&self.db, sf.id, parent_lfid, &name);
+        }
+    }
+
+    /// Propagate a remote folder move/rename to the local dir + localfolder row.
+    async fn on_remote_folder_move(
+        &self,
+        sf: &local::SyncFolderRow,
+        fid: u64,
+        parent: u64,
+        root: u64,
+        name: &str,
+        mtime: i64,
+    ) {
+        let lfid = self
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT id FROM localfolder WHERE syncid=?1 AND folderid=?2",
+                    rusqlite::params![sf.id, fid as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten();
+
+        if self.folder_is_within(parent, root).await {
+            // New location is inside this sync — ensure the parent chain and
+            // move/rename the local dir.
+            let Some((new_parent_lfid, new_parent_dir)) =
+                self.ensure_sync_dir_chain(sf, parent, Some(name), mtime)
+            else {
+                return;
+            };
+            let newpath = new_parent_dir.join(name);
+            match lfid {
+                Some(lfid) => {
+                    if let Some(oldpath) = self.local_path_for_lfid(sf, lfid) {
                         if oldpath != newpath {
                             if let Some(par) = newpath.parent() {
                                 let _ = std::fs::create_dir_all(par);
                             }
-                            let _ = std::fs::rename(&oldpath, &newpath);
+                            if oldpath.is_dir() {
+                                let _ = std::fs::rename(&oldpath, &newpath);
+                            }
                         }
-                        // Update localfile row name/parent.
-                        let _ = self.db.execute(
-                            "UPDATE localfile SET localparentfolderid=?1, name=?2 WHERE syncid=?3 AND fileid=?4",
-                            rusqlite::params![new_lfid, name, sf.id, fid as i64],
-                        );
                     }
+                    let _ = local::update_local_dir(
+                        &self.db,
+                        lfid,
+                        new_parent_lfid,
+                        name,
+                        mtime,
+                    );
                 }
-            } else {
-                // Unknown file — treat as new.
-                self.on_remote_file_event(md, folders).await;
+                None => {
+                    // Folder moved into scope — create the full chain.
+                    let _ = self.ensure_sync_dir_chain(sf, fid, Some(name), mtime);
+                }
             }
+        } else if lfid.is_some() {
+            // Moved out of this sync's scope — remove the local copy.
+            self.delete_local_dir(sf, fid, root).await;
         }
     }
 
@@ -981,13 +1095,11 @@ impl Engine {
             Ok(s) => s,
             Err(_) => return,
         };
-        // Track which localfile rows we see, for delete detection.
-        let mut seen: HashSet<(i64, String)> = HashSet::new(); // (lfid, name)
+        // Track which localfile/localfolder rows we see, for delete detection.
+        let mut seen_files: HashSet<(i64, String)> = HashSet::new(); // (lfid, name)
+        let mut seen_dirs: HashSet<i64> = HashSet::new(); // lfid
 
         for f in snap.files {
-            if self.ignore.ignores(&f.path) {
-                continue;
-            }
             let rel = match f.path.strip_prefix(&root) {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -1004,7 +1116,12 @@ impl Engine {
             let Some(lfid) = self.lfid_for_local_dir(sf, parent_rel) else {
                 continue;
             };
-            seen.insert((lfid, name.clone()));
+            // Mark seen BEFORE the ignore check: an ignored file still exists
+            // locally and must never trigger a remote delete.
+            seen_files.insert((lfid, name.clone()));
+            if self.ignore.ignores(&f.path) {
+                continue;
+            }
 
             let known = local::get_local_file(&self.db, sf.id, lfid, &name);
             let needs_upload = match known {
@@ -1021,9 +1138,23 @@ impl Engine {
                 });
             }
         }
-        // Deleted local files → propagate deletes for upload/sync types.
-        self.detect_local_deletes(sf, &seen).await;
-        self.recount_pending();
+        // Local dirs seen on disk — protects their localfolder rows from
+        // delete detection (and creates rows for empty local dirs).
+        for d in &snap.dirs {
+            let rel = match d.path.strip_prefix(&root) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            if let Some(lfid) = self.lfid_for_local_dir(sf, rel) {
+                seen_dirs.insert(lfid);
+            }
+        }
+        // Deleted local files/dirs → propagate deletes for upload/sync types.
+        self.detect_local_deletes(sf, &seen_files, &seen_dirs).await;
+        self.recount_pending().await;
     }
 
     /// lfid for a local dir path relative to sync root (creates rows as needed).
@@ -1039,13 +1170,63 @@ impl Engine {
         Some(lfid)
     }
 
-    /// Find localfile rows for this sync that weren't seen in the scan →
-    /// the local file was deleted; propagate remote delete for upload/sync.
-    async fn detect_local_deletes(&self, sf: &local::SyncFolderRow, seen: &HashSet<(i64, String)>) {
+    /// True when `dest` holds a local file whose on-disk (size, mtime)
+    /// differs from the recorded localfile state — i.e. the user modified
+    /// it locally and a remote change must not overwrite it.
+    fn local_file_locally_modified(
+        &self,
+        sf: &local::SyncFolderRow,
+        lfid: i64,
+        name: &str,
+        dest: &Path,
+    ) -> bool {
+        let Ok(md) = std::fs::metadata(dest) else {
+            return false; // nothing local — safe to download
+        };
+        if !md.is_file() {
+            return true; // a dir/symlink squats on the name — don't clobber
+        }
+        use std::os::unix::fs::MetadataExt;
+        let disk_size = md.size() as i64;
+        let disk_mtime = md.mtime();
+        match local::get_local_file(&self.db, sf.id, lfid, name) {
+            // No record but a file exists → untracked local file, keep it.
+            None => true,
+            Some((_id, _fid, size, mtime)) => {
+                size != disk_size || mtime != disk_mtime
+            }
+        }
+    }
+
+    /// On-disk state of a path we expected the scanner to have seen.
+    /// `Missing` means the path genuinely does not exist (safe to treat as a
+    /// local delete); any other outcome (exists, permission error, …) means
+    /// we can't be sure and must not propagate deletes.
+    fn local_path_state(path: &Path) -> LocalPathState {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => LocalPathState::Exists,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalPathState::Missing,
+            Err(_) => LocalPathState::Unknown,
+        }
+    }
+
+    /// Find localfile/localfolder rows for this sync that weren't seen in the
+    /// scan → propagate deletes for upload/sync types. Rows whose local dir
+    /// still exists on disk but wasn't scanned (unreadable, mid-scan race)
+    /// are left alone to avoid deleting remote data on a false positive.
+    async fn detect_local_deletes(
+        &self,
+        sf: &local::SyncFolderRow,
+        seen_files: &HashSet<(i64, String)>,
+        seen_dirs: &HashSet<i64>,
+    ) {
         let st = Self::sync_type_of(sf);
         if st == SyncType::Download {
             return;
         }
+        let root_lfid = self.sync_root_lfid(sf);
+        let dir_was_scanned = |lfid: i64| lfid == root_lfid.unwrap_or(-1) || seen_dirs.contains(&lfid);
+
         // All localfile rows for this sync.
         let rows: Vec<(i64, i64, Option<u64>, String)> = self
             .db
@@ -1063,20 +1244,100 @@ impl Engine {
             })
             .unwrap_or_default();
         for (_id, lfid, fileid, name) in rows {
-            if seen.contains(&(lfid, name.clone())) {
+            if seen_files.contains(&(lfid, name.clone())) {
+                continue;
+            }
+            let Some(fid) = fileid else {
+                // Never uploaded — just drop the stale row.
+                let _ = local::remove_local_file(&self.db, sf.id, lfid, &name);
+                continue;
+            };
+            // Decide whether this is a real local delete:
+            // - parent dir was scanned this pass → file vanished from a
+            //   healthy dir → delete.
+            // - parent dir row exists but wasn't scanned → only delete if the
+            //   dir is genuinely gone from disk (local dir delete); if it
+            //   still exists it was unreadable/racing → keep.
+            let dir_ok = if dir_was_scanned(lfid) {
+                true
+            } else {
+                match self
+                    .local_path_for_lfid(sf, lfid)
+                    .map(|p| Self::local_path_state(&p))
+                {
+                    Some(LocalPathState::Missing) => true,
+                    _ => false,
+                }
+            };
+            if !dir_ok {
                 continue;
             }
             // Deleted locally → delete remote file (upload & sync types).
-            if let Some(fid) = fileid {
-                let client = match self.client.read().await.clone() {
-                    Some(c) => c,
-                    None => continue,
-                };
-                info!("local delete detected, removing remote file {}", fid);
-                let _ = client.delete_file(fid as u64).await;
-                let _ = remote::delete_file(&self.db, fid as u64);
-                let _ = local::remove_local_file(&self.db, sf.id, lfid, &name);
+            let client = match self.client.read().await.clone() {
+                Some(c) => c,
+                None => continue,
+            };
+            info!("local delete detected, removing remote file {}", fid);
+            let _ = client.delete_file(fid as u64).await;
+            let _ = remote::delete_file(&self.db, fid as u64);
+            let _ = local::remove_local_file(&self.db, sf.id, lfid, &name);
+        }
+
+        // Local dir deletes: localfolder rows not seen this scan whose path
+        // is genuinely gone → remove remote folder + row tree.
+        let dir_rows: Vec<(i64, i64, Option<u64>, String)> = self
+            .db
+            .with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT id, localparentfolderid, folderid, name FROM localfolder WHERE syncid=?1",
+                )?;
+                let v = st
+                    .query_map(rusqlite::params![sf.id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .flatten()
+                    .collect();
+                Ok(v)
+            })
+            .unwrap_or_default();
+        let mut removed: HashSet<i64> = HashSet::new();
+        for &(lfid, parent, folderid, ref _name) in &dir_rows {
+            if lfid == root_lfid.unwrap_or(-1) || seen_dirs.contains(&lfid) || removed.contains(&lfid)
+            {
+                continue;
             }
+            // Skip if an ancestor was already removed (recursive delete covers it).
+            let mut anc = parent;
+            let mut covered = false;
+            for _ in 0..128 {
+                if removed.contains(&anc) {
+                    covered = true;
+                    break;
+                }
+                match dir_rows.iter().find(|(id, _, _, _)| *id == anc) {
+                    Some((_, p, _, _)) if *p != 0 => anc = *p,
+                    _ => break,
+                }
+            }
+            if covered {
+                continue;
+            }
+            let state = self
+                .local_path_for_lfid(sf, lfid)
+                .map(|p| Self::local_path_state(&p));
+            if !matches!(state, Some(LocalPathState::Missing)) {
+                continue;
+            }
+            if let Some(rfid) = folderid {
+                if let Some(client) = self.client.read().await.clone() {
+                    info!("local dir delete detected, removing remote folder {}", rfid);
+                    let _ = client.delete_folder(rfid as u64, true).await;
+                    // Remove remote metadata rows for the subtree.
+                    let _ = remote::delete_folder_tree(&self.db, rfid as u64);
+                }
+            }
+            let _ = local::remove_local_dir_tree(&self.db, lfid);
+            removed.insert(lfid);
         }
     }
 
@@ -1102,8 +1363,9 @@ impl Engine {
                 }
             };
             if let Some(job) = dl {
+                self.mark_syncing().await;
                 self.do_download(&job).await;
-                self.recount_pending();
+                self.recount_pending().await;
                 continue;
             }
             let ul = {
@@ -1117,9 +1379,24 @@ impl Engine {
                 }
             };
             if let Some(job) = ul {
+                self.mark_syncing().await;
                 self.do_upload(&job).await;
-                self.recount_pending();
+                self.recount_pending().await;
+            } else {
+                // Nothing queued — drop back to connected.
+                let mut st = self.status.write().await;
+                if *st == Status::Syncing {
+                    *st = Status::Connected;
+                }
             }
+        }
+    }
+
+    /// Reflect active transfers in the reported status.
+    async fn mark_syncing(&self) {
+        let mut st = self.status.write().await;
+        if *st == Status::Connected {
+            *st = Status::Syncing;
         }
     }
 
@@ -1152,9 +1429,25 @@ impl Engine {
         let writer = tokio::io::BufWriter::new(file);
         match client.download_to(job.fileid, writer).await {
             Ok(n) => {
+                if job.size != 0 && n != job.size {
+                    warn!(
+                        "download {}: size mismatch (got {} bytes, expected {})",
+                        job.path.display(),
+                        n,
+                        job.size
+                    );
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    let _ = tokio::fs::remove_file(&job.path).await;
+                    return;
+                }
                 let _ = tokio::fs::rename(&tmp, &job.path).await;
+                // Set the remote mtime so the local scanner doesn't see a
+                // phantom modification and re-upload the file we just got.
+                if let Err(e) = local::set_file_mtime(&job.path, job.mtime) {
+                    warn!("download {}: set mtime failed: {}", job.path.display(), e);
+                }
                 info!("downloaded {} bytes -> {}", n, job.path.display());
-                // Record localfile row + set mtime.
+                // Record localfile row.
                 let sf = local::load_sync_folders(&self.db)
                     .into_iter()
                     .find(|s| s.id == job.syncid);
@@ -1199,13 +1492,6 @@ impl Engine {
                 }
             }
         };
-        let data = match tokio::fs::read(&job.path).await {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("upload {}: read failed: {}", job.path.display(), e);
-                return;
-            }
-        };
         let name = job
             .path
             .file_name()
@@ -1217,8 +1503,9 @@ impl Engine {
             Some(m.mtime())
         });
         let ctime = mtime;
+        // Streamed upload — the file isn't buffered fully in memory.
         match client
-            .upload_file(folderid.unwrap_or(0), &name, data, mtime, ctime)
+            .upload_file_path(folderid.unwrap_or(0), &name, &job.path, mtime, ctime, false)
             .await
         {
             Ok(md) => {
@@ -1360,9 +1647,29 @@ impl Engine {
     }
 
     pub async fn add_sync_folder(&self, spec: &str) -> anyhow::Result<()> {
-        let parts: Vec<&str> = spec.splitn(2, ',').collect();
-        let local_path = parts[0].trim();
-        let remote_part = parts.get(1).map(|s| s.trim());
+        // Preferred spec: JSON {"local","remote","type"} — safe for paths
+        // containing commas. Legacy "local,remote" is still accepted.
+        #[derive(serde::Deserialize)]
+        struct Spec {
+            local: String,
+            remote: Option<String>,
+            #[serde(rename = "type")]
+            sync_type: Option<String>,
+        }
+        let (local_path, remote_part, type_override) =
+            match serde_json::from_str::<Spec>(spec) {
+                Ok(s) => (s.local, s.remote, s.sync_type),
+                Err(_) => {
+                    let parts: Vec<&str> = spec.splitn(2, ',').collect();
+                    (
+                        parts[0].trim().to_string(),
+                        parts.get(1).map(|s| s.trim().to_string()),
+                        None,
+                    )
+                }
+            };
+        let local_path = local_path.as_str();
+        let remote_part = remote_part.as_deref();
 
         let local = crate::paths::absolutize(Path::new(local_path));
         if !local.is_dir() {
@@ -1390,7 +1697,12 @@ impl Engine {
             md.folder_id()
         };
 
-        let synctype = match self.cfg.sync_type {
+        // Per-folder type from the spec wins over the daemon-wide flag.
+        let synctype = match type_override
+            .as_deref()
+            .and_then(SyncType::parse)
+            .unwrap_or(self.cfg.sync_type)
+        {
             SyncType::Upload => 1,
             SyncType::Download => 2,
             SyncType::Sync => 0,
@@ -1454,7 +1766,11 @@ impl Engine {
         }
 
         match outcome {
-            crate::binapi::AuthOutcome::Success { auth, userid } => {
+            crate::binapi::AuthOutcome::Success {
+                auth,
+                userid,
+                apiserver,
+            } => {
                 let _ = self.db.set_setting("auth", &auth);
                 let _ = self.db.set_setting("userid", &userid.to_string());
                 // Build the JSON API client with the new token.
@@ -1462,6 +1778,11 @@ impl Engine {
                     .map_err(|e| anyhow::anyhow!("api client: {}", e))?;
                 let mut tc = c;
                 tc.set_auth(Some(auth));
+                if let Some(api) = apiserver.as_deref() {
+                    let base = remote::api_base_url(api);
+                    let _ = self.db.set_setting("apibase", &base);
+                    tc.set_base(&base);
+                }
                 // Sanity-check the token against the JSON API.
                 match tc.userinfo(None, None, None).await {
                     Ok(r) if r.result == 0 => {}

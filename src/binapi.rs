@@ -430,6 +430,9 @@ pub enum AuthOutcome {
     Success {
         auth: String,
         userid: u64,
+        /// JSON API host for this account's region (e.g. eapi.pcloud.com),
+        /// when the server reports it via `getapiserver`.
+        apiserver: Option<String>,
     },
     /// result==2297: 2FA code required. Submit via `tfa_login`.
     NeedTfa {
@@ -458,6 +461,10 @@ fn classify(res: &BVal, host: &str) -> AuthOutcome {
                 .unwrap_or("")
                 .to_string(),
             userid: res.get("userid").and_then(|v| v.num()).unwrap_or(0),
+            apiserver: res
+                .get("apiserver")
+                .and_then(|v| v.string())
+                .map(|s| s.to_string()),
         },
         2297 => AuthOutcome::NeedTfa {
             token: res
@@ -677,7 +684,7 @@ mod tests {
                 println!("2FA required: token={} tfatype={} hasdevices={} host={}",
                          token, code_type_hint, hasdevices, host);
             }
-            AuthOutcome::Success { auth, userid } => {
+            AuthOutcome::Success { auth, userid, .. } => {
                 println!("SUCCESS auth={} userid={}", auth, userid);
             }
             other => panic!("unexpected outcome: {:?}", other),
