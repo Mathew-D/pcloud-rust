@@ -30,6 +30,8 @@ struct TrayState {
     used: u64,
     total: u64,
     free: u64,
+    /// Bytes queued or in flight across all transfers.
+    tbytes: u64,
 }
 
 impl Default for TrayState {
@@ -41,6 +43,7 @@ impl Default for TrayState {
             used: 0,
             total: 0,
             free: 0,
+            tbytes: 0,
         }
     }
 }
@@ -97,6 +100,19 @@ impl Tray for TrayState {
                         human_bytes(self.free)
                     ),
                     enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if self.tbytes > 0 {
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Queued for transfer: {} — click for details",
+                        human_bytes(self.tbytes)
+                    ),
+                    activate: Box::new(|_| show_pending_transfers()),
                     ..Default::default()
                 }
                 .into(),
@@ -187,6 +203,45 @@ fn quit() {
         let _ = rt.block_on(pcloudrs::rpc::client::call("finalize", None));
         std::thread::sleep(Duration::from_millis(800));
         std::process::exit(0);
+    });
+}
+
+/// Show the queued/in-flight transfer list in a zenity dialog.
+fn show_pending_transfers() {
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let Ok(v) = rt.block_on(pcloudrs::rpc::client::call("transfers", None)) else {
+            return;
+        };
+        let Some(rows) = v.as_array() else {
+            return;
+        };
+        if rows.is_empty() {
+            let _ = zenity(&["--info", "--text=No transfers queued."]);
+            return;
+        }
+        let mut args: Vec<String> = vec![
+            "--list".into(),
+            "--title=pcloudrs — pending transfers".into(),
+            "--width=640".into(),
+            "--height=400".into(),
+            "--column=Size".into(),
+            "--column=Direction".into(),
+            "--column=Via".into(),
+            "--column=Name".into(),
+        ];
+        for t in rows {
+            let size = human_bytes(t["size"].as_u64().unwrap_or(0));
+            let dir = t["dir"].as_str().unwrap_or("");
+            let kind = t["kind"].as_str().unwrap_or("");
+            let name = t["name"].as_str().unwrap_or("").replace('|', "/");
+            args.push(format!("{size}|{dir}|{kind}|{name}"));
+        }
+        let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = zenity(&argrefs);
     });
 }
 
@@ -499,7 +554,7 @@ fn tfa_prompt_loop(rt: &tokio::runtime::Runtime, max: u32) {
 // status poller
 // ---------------------------------------------------------------------
 
-fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
+fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64, u64)>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -517,7 +572,7 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
 
         if !pcloudrs::rpc::client::daemon_running() {
             ensure_daemon(&mut last_spawn, &mut next_login_prompt);
-            let _ = tx.send(("starting".into(), "starting daemon…".into(), false, 0, 0, 0));
+            let _ = tx.send(("starting".into(), "starting daemon…".into(), false, 0, 0, 0, 0));
             prev_word.clear();
             auth_prompted = false;
             std::thread::sleep(Duration::from_secs(2));
@@ -533,13 +588,14 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
                 let total = v["totalsize"].as_u64().unwrap_or(0);
                 let free = v["freespace"].as_u64().unwrap_or(0);
                 let tbytes = v["transferbytes"].as_u64().unwrap_or(0);
-                let text = format_status_text(&word, pending, mounted, tbytes);
-                (word, text, mounted, used, total, free)
+                let text = format_status_text(&word, pending, mounted);
+                (word, text, mounted, used, total, free, tbytes)
             }
             Err(error) => (
                 "unknown".into(),
                 format!("status unavailable: {error:#}"),
                 false,
+                0,
                 0,
                 0,
                 0,
@@ -565,19 +621,9 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
     }
 }
 
-fn format_status_text(word: &str, pending: u64, mounted: bool, transfer_bytes: u64) -> String {
+fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
-    if transfer_bytes > 0 {
-        format!(
-            "{} ({}, {} pending, {} queued)",
-            word,
-            mount_text,
-            pending,
-            human_bytes(transfer_bytes)
-        )
-    } else {
-        format!("{} ({}, {} pending)", word, mount_text, pending)
-    }
+    format!("{} ({}, {} pending)", word, mount_text, pending)
 }
 
 fn human_bytes(n: u64) -> String {
@@ -666,10 +712,10 @@ fn main() {
     let tray = TrayState::default();
     let handle = tray.spawn().expect("failed to register tray icon");
 
-    let (tx, rx) = mpsc::channel::<(String, String, bool, u64, u64, u64)>();
+    let (tx, rx) = mpsc::channel::<(String, String, bool, u64, u64, u64, u64)>();
     std::thread::spawn(move || status_loop(tx));
 
-    while let Ok((word, text, mounted, used, total, free)) = rx.recv() {
+    while let Ok((word, text, mounted, used, total, free, tbytes)) = rx.recv() {
         handle.update(|t: &mut TrayState| {
             t.status_word = word.clone();
             t.status_text = text.clone();
@@ -677,6 +723,7 @@ fn main() {
             t.used = used;
             t.total = total;
             t.free = free;
+            t.tbytes = tbytes;
         });
     }
 }
@@ -699,16 +746,16 @@ mod tests {
     #[test]
     fn tray_status_reports_mount_state_and_icons_distinguish_unhealthy_state() {
         assert_eq!(
-            format_status_text("connected", 3, true, 0),
+            format_status_text("connected", 3, true),
             "connected (mounted, 3 pending)"
         );
         assert_eq!(
-            format_status_text("connected", 0, false, 0),
+            format_status_text("connected", 0, false),
             "connected (not mounted, 0 pending)"
         );
         assert_eq!(
-            format_status_text("syncing", 2, true, 1_500_000_000),
-            "syncing (mounted, 2 pending, 1.4 GiB queued)"
+            format_status_text("syncing", 2, true),
+            "syncing (mounted, 2 pending)"
         );
 
         let icon = |status_word: &str, mounted| {

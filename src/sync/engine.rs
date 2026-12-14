@@ -134,6 +134,17 @@ pub enum FuseUploadDone {
     },
 }
 
+/// One queued or in-flight transfer, for status display.
+pub struct PendingTransfer {
+    /// "upload" or "download".
+    pub direction: &'static str,
+    /// "fuse" (write-through mount) or "sync" (sync folder).
+    pub kind: &'static str,
+    /// Display name — remote name for fuse uploads, file name otherwise.
+    pub name: String,
+    pub size: u64,
+}
+
 pub struct Engine {
     cfg: Config,
     db: Arc<Db>,
@@ -335,6 +346,40 @@ impl Engine {
     /// Bytes currently queued or in flight across all transfer types.
     pub fn transfer_bytes(&self) -> u64 {
         self.transfer_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of every queued/in-flight transfer across downloads,
+    /// sync uploads, and FUSE uploads — for the tray detail view.
+    pub async fn pending_transfers(&self) -> Vec<PendingTransfer> {
+        let mut out = Vec::new();
+        for j in self.pending_downloads.read().await.values() {
+            out.push(PendingTransfer {
+                direction: "download",
+                kind: "sync",
+                name: j.name.clone(),
+                size: j.size,
+            });
+        }
+        for (path, j) in self.pending_uploads.read().await.iter() {
+            out.push(PendingTransfer {
+                direction: "upload",
+                kind: "sync",
+                name: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                size: j.size,
+            });
+        }
+        for j in self.fuse_uploads.lock().unwrap().values() {
+            out.push(PendingTransfer {
+                direction: "upload",
+                kind: "fuse",
+                name: j.spec.name.clone(),
+                size: j.bytes,
+            });
+        }
+        out
     }
 
     async fn recount_pending(&self) {

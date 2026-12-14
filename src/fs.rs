@@ -1793,20 +1793,35 @@ impl Filesystem for PcloudFs {
             }
         };
         if let Some(rx) = rx {
-            match self.run_remote(rx) {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    warn!("fsync upload failed: {e}");
-                    self.fail_handle(fh, &anyhow::anyhow!("{e}"));
-                    reply.error(libc::EIO);
-                    return;
+            // fsync must wait for the upload, but blocking the single FUSE
+            // dispatch thread for a whole-file upload freezes every other
+            // op (an 800 MiB file at ~4 MiB/s = minutes of "loading" in
+            // the file manager). The reply sender is Send + 'static, so a
+            // helper thread can wait and reply later while the dispatch
+            // loop keeps serving requests. Upload errors still surface on
+            // the handle via the fuse_done drain.
+            std::thread::spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        warn!("fsync runtime failed: {e}");
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                };
+                match rt.block_on(rx) {
+                    Ok(Ok(_)) => reply.ok(),
+                    Ok(Err(e)) => {
+                        warn!("fsync upload failed: {e}");
+                        reply.error(libc::EIO);
+                    }
+                    Err(_) => reply.error(libc::EIO),
                 }
-                Err(e) => {
-                    warn!("fsync upload failed: {e}");
-                    reply.error(libc::EIO);
-                    return;
-                }
-            }
+            });
+            return;
         }
         reply.ok();
     }

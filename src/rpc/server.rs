@@ -104,6 +104,18 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
             None => Reply::err("no mount point configured"),
         },
         "pending" => Reply::ok(serde_json::json!(state.engine.pending_count())),
+        "transfers" => {
+            let list = state.engine.pending_transfers().await;
+            Reply::ok(serde_json::json!(list
+                .iter()
+                .map(|t| serde_json::json!({
+                    "dir": t.direction,
+                    "kind": t.kind,
+                    "name": t.name,
+                    "size": t.size,
+                }))
+                .collect::<Vec<_>>()))
+        }
         "sync_list" | "listsync" => {
             let list = state.engine.list_sync_folders().await;
             Reply::ok(serde_json::json!(list))
