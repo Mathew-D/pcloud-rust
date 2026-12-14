@@ -201,6 +201,21 @@ impl Db {
         let _ = self.set_setting(id, &value.to_string());
     }
 
+    /// Account quota in bytes: (used, total, free).
+    ///
+    /// pCloud sometimes reports `freequota` as 0 even when space remains,
+    /// so a zero stored value falls back to `quota - usedquota` (identical
+    /// result when the account is genuinely full).
+    pub fn quota_info(&self) -> (u64, u64, u64) {
+        let used = self.get_setting_uint("usedquota", 0);
+        let total = self.get_setting_uint("quota", 0);
+        let mut free = self.get_setting_uint("freequota", 0);
+        if free == 0 {
+            free = total.saturating_sub(used);
+        }
+        (used, total, free)
+    }
+
     /// Begin an immediate transaction scope.
     pub fn transaction<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
         self.with_conn(|c| {
