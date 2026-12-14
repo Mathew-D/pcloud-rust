@@ -83,10 +83,17 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                 },
                 None => false,
             };
+            let db = state.engine.db();
+            let used = db.get_setting_uint("usedquota", 0);
+            let total = db.get_setting_uint("quota", 0);
+            let free = db.get_setting_uint("freequota", total.saturating_sub(used));
             Reply::ok(serde_json::json!({
                 "status": st.as_str(),
                 "pending": pending,
                 "mounted": mounted,
+                "usedspace": used,
+                "totalsize": total,
+                "freespace": free,
             }))
         }
         "mount_path" => match state.mount_point.as_deref() {

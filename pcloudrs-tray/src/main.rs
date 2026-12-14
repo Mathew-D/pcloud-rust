@@ -504,7 +504,9 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
                 let word = v["status"].as_str().unwrap_or("unknown").to_string();
                 let pending = v["pending"].as_u64().unwrap_or(0);
                 let mounted = v["mounted"].as_bool().unwrap_or(false);
-                let text = format_status_text(&word, pending, mounted);
+                let used = v["usedspace"].as_u64().unwrap_or(0);
+                let total = v["totalsize"].as_u64().unwrap_or(0);
+                let text = format_status_text(&word, pending, mounted, used, total);
                 (word, text, mounted)
             }
             Err(error) => (
@@ -533,9 +535,29 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool)>) {
     }
 }
 
-fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
+fn format_status_text(word: &str, pending: u64, mounted: bool, used: u64, total: u64) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
-    format!("{} ({}, {} pending)", word, mount_text, pending)
+    let mut text = format!("{} ({}, {} pending", word, mount_text, pending);
+    if total > 0 {
+        text.push_str(&format!(", {} / {}", human_bytes(used), human_bytes(total)));
+    }
+    text.push(')');
+    text
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -639,12 +661,12 @@ mod tests {
     #[test]
     fn tray_status_reports_mount_state_and_icons_distinguish_unhealthy_state() {
         assert_eq!(
-            format_status_text("connected", 3, true),
+            format_status_text("connected", 3, true, 0, 0),
             "connected (mounted, 3 pending)"
         );
         assert_eq!(
-            format_status_text("connected", 0, false),
-            "connected (not mounted, 0 pending)"
+            format_status_text("connected", 0, false, 5 << 30, 500 << 30),
+            "connected (not mounted, 0 pending, 5.0 GiB / 500.0 GiB)"
         );
 
         let icon = |status_word: &str, mounted| {

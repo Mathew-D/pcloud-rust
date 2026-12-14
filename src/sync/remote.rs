@@ -28,6 +28,20 @@ pub struct FileRow {
     pub mtime: i64,
 }
 
+/// Persist account quota figures (`quota`/`usedquota`/`freequota`, bytes)
+/// reported by `userinfo` into the setting table.
+pub fn store_quota(db: &Db, info: &crate::api::UserInfo) {
+    for (key, val) in [
+        ("quota", info.quota),
+        ("usedquota", info.usedquota),
+        ("freequota", info.freequota),
+    ] {
+        if let Some(v) = val {
+            let _ = db.set_setting(key, &v.to_string());
+        }
+    }
+}
+
 /// Apply a metadata record to the cache DB.
 pub fn upsert_metadata(db: &Db, md: &Metadata) -> rusqlite::Result<()> {
     // pCloud ids/hashes are u64; SQLite INTEGER is i64. Cast bit-preserving —
@@ -267,9 +281,7 @@ pub async fn authenticate(
             if let Some(uid) = info.userid {
                 let _ = db.set_setting("userid", &uid.to_string());
             }
-            if let Some(q) = info.quota {
-                let _ = db.set_setting("quota", &q.to_string());
-            }
+            store_quota(db, &info);
             if cfg.save_password {
                 let _ = db.set_setting("password", &pass);
                 let _ = db.set_setting("savepassword", "1");

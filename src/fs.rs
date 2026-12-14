@@ -1726,17 +1726,37 @@ impl Filesystem for PcloudFs {
     }
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
-        // Report generous values; quota is enforced server-side.
-        reply.statfs(
-            u64::MAX / 512,
-            u64::MAX / 512,
-            u64::MAX / 512,
-            u64::MAX,
-            u64::MAX,
-            BLKSIZE,
-            255,
-            BLKSIZE,
-        );
+        // Report real account quota when known (persisted by the engine's
+        // quota refresh); fall back to generous values otherwise.
+        let quota = self.db.get_setting_uint("quota", 0);
+        if quota > 0 {
+            let used = self.db.get_setting_uint("usedquota", 0);
+            let free = self
+                .db
+                .get_setting_uint("freequota", quota.saturating_sub(used));
+            let bs = u64::from(BLKSIZE);
+            reply.statfs(
+                quota.div_ceil(bs),
+                free.div_ceil(bs),
+                free.div_ceil(bs),
+                u64::MAX,
+                u64::MAX,
+                BLKSIZE,
+                255,
+                BLKSIZE,
+            );
+        } else {
+            reply.statfs(
+                u64::MAX / 512,
+                u64::MAX / 512,
+                u64::MAX / 512,
+                u64::MAX,
+                u64::MAX,
+                BLKSIZE,
+                255,
+                BLKSIZE,
+            );
+        }
     }
 
     fn listxattr(&mut self, _req: &Request, _ino: u64, size: u32, reply: ReplyXattr) {

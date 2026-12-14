@@ -148,6 +148,21 @@ pub fn parse_command(line: &str) -> anyhow::Result<(String, Option<String>)> {
     }
 }
 
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
 fn nonempty(s: String) -> Option<String> {
     if s.is_empty() {
         None
@@ -163,6 +178,17 @@ fn print_result(cmd: &str, data: &serde_json::Value) {
             let st = data["status"].as_str().unwrap_or("unknown");
             let pending = data["pending"].as_u64().unwrap_or(0);
             println!("status: {} ({} pending)", st, pending);
+            let total = data["totalsize"].as_u64().unwrap_or(0);
+            if total > 0 {
+                let used = data["usedspace"].as_u64().unwrap_or(0);
+                let free = data["freespace"].as_u64().unwrap_or(0);
+                println!(
+                    "storage: {} / {} used, {} free",
+                    human_bytes(used),
+                    human_bytes(total),
+                    human_bytes(free)
+                );
+            }
         }
         "pending" => {
             println!("{}", data.as_u64().unwrap_or(0));

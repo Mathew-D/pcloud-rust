@@ -13,7 +13,7 @@ use crate::api::{Client, DiffEntry, Metadata};
 use crate::db::Db;
 use crate::settings::{Config, Flags, SyncType};
 use crate::status::Status;
-use crate::{error, info, warn};
+use crate::{debug, error, info, warn};
 
 use super::ignore::{self, IgnoreRules};
 use super::local;
@@ -277,6 +277,10 @@ impl Engine {
             let e = self.clone();
             tokio::spawn(async move { e.transfer_loop().await })
         };
+        let quota_task = {
+            let e = self.clone();
+            tokio::spawn(async move { e.quota_loop().await })
+        };
 
         tokio::select! {
             _ = self.shutdown.notified() => {
@@ -285,8 +289,27 @@ impl Engine {
             r = diff_task => { warn!("diff loop exited: {:?}", r); }
             r = scan_task => { warn!("scan loop exited: {:?}", r); }
             r = work_task => { warn!("transfer loop exited: {:?}", r); }
+            r = quota_task => { warn!("quota loop exited: {:?}", r); }
         }
         Ok(())
+    }
+
+    /// Refresh account quota figures (`quota`/`usedquota`/`freequota`) from
+    /// `userinfo` — first tick shortly after start (picks up accounts that
+    /// logged in before these fields were persisted), then every 30 min.
+    async fn quota_loop(self: &Arc<Self>) {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        loop {
+            let client = self.client.read().await.clone();
+            let token = self.db.get_setting("auth").ok().flatten();
+            if let (Some(client), Some(token)) = (client, token) {
+                match client.check_auth(&token).await {
+                    Ok(info) => remote::store_quota(&self.db, &info),
+                    Err(e) => debug!("quota refresh failed: {}", e),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+        }
     }
 
     /// The startup configuration (read-only view for subsystems like FUSE).
@@ -1975,9 +1998,7 @@ impl Engine {
                 if let Some(uid) = info.userid {
                     let _ = self.db.set_setting("userid", &uid.to_string());
                 }
-                if let Some(q) = info.quota {
-                    let _ = self.db.set_setting("quota", &q.to_string());
-                }
+                remote::store_quota(&self.db, &info);
                 if p.save_password {
                     self.db.set_setting("password", &p.password)?;
                     self.db.set_setting("savepassword", "1")?;
