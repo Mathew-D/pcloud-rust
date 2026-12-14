@@ -34,29 +34,13 @@ struct Cli {
     #[arg(short = 'r', long = "trusted-device")]
     trusted_device: bool,
 
-    /// Ask for crypto password (unsupported — crypto folders not implemented).
-    #[arg(short = 'c', long = "crypto")]
-    crypto: bool,
-
-    /// Use account password as crypto password.
-    #[arg(long = "pass-as-crypto")]
-    pass_as_crypto: bool,
-
     /// Run as a background daemon.
     #[arg(short = 'd', long = "daemonize", env = "PCLOUD_DAEMONIZE")]
     daemonize: bool,
 
-    /// Keep parent process alive and process commands.
-    #[arg(short = 'o', long = "commands")]
-    commands: bool,
-
     /// Open command prompt to interact with running daemon.
     #[arg(short = 'k', long = "commands-only")]
     commands_only: bool,
-
-    /// Register a new pCloud account (unsupported).
-    #[arg(short = 'n', long = "new-user")]
-    new_user: bool,
 
     /// Save user password in the database.
     #[arg(short = 's', long = "save-password")]
@@ -97,14 +81,6 @@ struct Cli {
     /// Do not mount the FUSE filesystem.
     #[arg(long = "no-mount")]
     no_mount: bool,
-
-    /// Crypto folder password.
-    #[arg(long = "crypto-password", env = "PCLOUD_CRYPTO_PASSWORD", hide_env_values = true)]
-    crypto_password: Option<String>,
-
-    /// Don't prompt for confirmation.
-    #[arg(short = 'y', long = "yes", conflicts_with = "pass_as_crypto")]
-    yes: bool,
 
     /// Mount point for the FUSE filesystem.
     #[arg(short = 'm', long = "mount-point", alias = "mountpoint")]
@@ -200,10 +176,6 @@ fn build_config(cli: &Cli) -> Config {
     if let Some(p) = &cli.mount_point {
         cfg.mount_point = Some(p.clone());
     }
-    if let Some(cp) = &cli.crypto_password {
-        cfg.crypt_password = Some(cp.clone());
-    }
-    cfg.no_confirm = cli.yes;
     cfg.save_password = cli.save_password;
     cfg.foreground = cli.foreground;
     cfg
@@ -220,17 +192,6 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(dir) = paths::pcloud_dir() {
         info!("using {}", dir.display());
-    }
-
-    // Warn about unsupported flags.
-    if cli.crypto || cli.pass_as_crypto {
-        eprintln!("warning: crypto folders are not supported in this build");
-    }
-    if cli.new_user {
-        eprintln!("warning: new user registration is not supported");
-    }
-    if cli.commands {
-        eprintln!("warning: -o/--commands is ignored (use -k for command mode)");
     }
 
     // `-k`: interactive command prompt talking to a running daemon.

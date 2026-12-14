@@ -40,8 +40,15 @@ The settings window requires a Wayland session.
 ```bash
 cargo build --release --workspace   # → target/release/{pcloudrs,pcloudrs-tray,pcloudrs-gui}
 cargo test                          # unit + mock-API + stress suite
-cargo test -- --ignored             # + live pCloud API smoke tests
+# Opt-in: makes calls to the live pCloud API.
+cargo test --test live_api -- --ignored
 ```
+
+The live API tests create temporary files/folders in the account and attempt
+to clean them up; a test failure may leave them behind.
+
+The isolated FUSE test is separate and requires mount permission:
+`cargo test --test fuse_copy -- --ignored`.
 
 ### Nix (NixOS)
 
@@ -124,9 +131,6 @@ Tests cover binapi codec round-trips, fs internals, a mock JSON-API server
 covering auth/diff/listfolder/upload/mutations, SQLite remote-index
 stress, concurrency/large-payload stress, and `#[ignore]`d live pCloud
 smoke tests that read the token from `data.db`.
-
-The isolated staged-copy FUSE test uses a mock API and requires permission to
-mount FUSE: `cargo test --test fuse_copy -- --ignored`.
 
 ## License
 
