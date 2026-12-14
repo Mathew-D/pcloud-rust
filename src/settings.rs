@@ -54,17 +54,12 @@ pub struct Config {
     pub fs_event_log: Option<PathBuf>,
     pub fuse_opts: Vec<String>,
     pub mount_point: Option<PathBuf>,
-    pub crypt_password: Option<String>,
     /// Whether to run the FUSE mount.
     pub mount: bool,
-    /// Command-mode flag (control socket client).
-    pub command_mode: bool,
     /// Foreground flag.
     pub foreground: bool,
     /// Sync-type flag for `sync add`.
     pub sync_type: SyncType,
-    /// Whether to confirm deletions interactively (`-y` disables).
-    pub no_confirm: bool,
     /// Save the account password in the DB after login (`-s`).
     pub save_password: bool,
 }
@@ -96,12 +91,9 @@ impl Default for Config {
                 .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
                 .unwrap_or_default(),
             mount_point: None,
-            crypt_password: std::env::var("PCLOUD_CRYPTO_PASSWORD").ok(),
             mount: true,
-            command_mode: false,
             foreground: false,
             sync_type: SyncType::Sync,
-            no_confirm: false,
             save_password: false,
         }
     }

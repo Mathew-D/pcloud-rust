@@ -87,6 +87,8 @@ pub struct Engine {
     pending: AtomicU64,
     ignore: IgnoreRules,
     shutdown: tokio::sync::Notify,
+    /// Wakes the transfer loop as soon as a job is queued (no poll delay).
+    transfer_notify: tokio::sync::Notify,
     /// Pending 2FA login (binapi token + credentials) awaiting a code.
     pending_tfa: RwLock<Option<TfaPending>>,
 }
@@ -107,11 +109,14 @@ impl Engine {
     pub fn new(cfg: Config, db: Arc<Db>, flags: Arc<Flags>) -> Self {
         // Load ignore rules from settings if present.
         let ignore = {
-            let pats = db
+            let mut pats = db
                 .get_setting("ignorepatterns")
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| ignore::DEFAULT_PATTERNS.to_string());
+            // In-progress download temps must never upload as new files,
+            // even when the user overrides the ignore patterns.
+            pats.push_str(";*.pcloudrs-partial");
             let paths = db
                 .get_setting("ignorepaths")
                 .ok()
@@ -131,6 +136,7 @@ impl Engine {
             pending: AtomicU64::new(0),
             ignore,
             shutdown: tokio::sync::Notify::new(),
+            transfer_notify: tokio::sync::Notify::new(),
             pending_tfa: RwLock::new(None),
         }
     }
@@ -330,7 +336,7 @@ impl Engine {
         if !failed {
             // Get current diffid (omitting diffid param returns latest).
             if let Ok(d) = client.diff(u64::MAX, 1, false).await {
-                let _ = self.db.set_setting_uint("diffid", d.diffid);
+                self.db.set_setting_uint("diffid", d.diffid);
             }
         }
         info!("initial listing complete: {} entries", count);
@@ -538,6 +544,7 @@ impl Engine {
                 mtime,
             });
         }
+        self.transfer_notify.notify_one();
         self.recount_pending().await;
     }
 
@@ -958,8 +965,10 @@ impl Engine {
             return false;
         };
         match local::get_local_file(&self.db, syncid, leaf_lfid, name) {
-            Some((_id, fid, lsize, lmtime)) => {
-                fid.map(|f| f as u64) == Some(fileid) && lsize == size as i64 && lmtime == mtime
+            Some(record) => {
+                record.fileid.map(|f| f as u64) == Some(fileid)
+                    && record.size == size as i64
+                    && record.mtime == mtime
             }
             None => false,
         }
@@ -1120,14 +1129,41 @@ impl Engine {
             // locally and must never trigger a remote delete.
             seen_files.insert((lfid, name.clone()));
             if self.ignore.ignores(&f.path) {
+                // Sweep partial downloads orphaned by a crash (>24h stale).
+                if name.ends_with(".pcloudrs-partial") {
+                    if let Ok(md) = std::fs::metadata(&f.path) {
+                        use std::os::unix::fs::MetadataExt;
+                        let age = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64 - md.mtime())
+                            .unwrap_or(0);
+                        if age > 86_400 {
+                            let _ = std::fs::remove_file(&f.path);
+                        }
+                    }
+                }
                 continue;
             }
 
-            let known = local::get_local_file(&self.db, sf.id, lfid, &name);
-            let needs_upload = match known {
-                Some((_id, _fid, size, mtime)) => {
-                    size != f.size as i64 || mtime != f.mtime
-                }
+            let needs_upload = match local::get_local_file(&self.db, sf.id, lfid, &name) {
+                Some(record) => match local::file_changed_since_sync(
+                    &self.db,
+                    &record,
+                    &f.path,
+                    f.size,
+                    f.mtime,
+                    f.change_time,
+                ) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        warn!(
+                            "cannot verify local change for {}: {}",
+                            f.path.display(),
+                            error
+                        );
+                        true
+                    }
+                },
                 None => true,
             };
             if needs_upload {
@@ -1136,6 +1172,7 @@ impl Engine {
                     path: f.path.clone(),
                     syncid: sf.id,
                 });
+                self.transfer_notify.notify_one();
             }
         }
         // Local dirs seen on disk — protects their localfolder rows from
@@ -1187,13 +1224,28 @@ impl Engine {
             return true; // a dir/symlink squats on the name — don't clobber
         }
         use std::os::unix::fs::MetadataExt;
-        let disk_size = md.size() as i64;
+        let disk_size = md.size();
         let disk_mtime = md.mtime();
         match local::get_local_file(&self.db, sf.id, lfid, name) {
             // No record but a file exists → untracked local file, keep it.
             None => true,
-            Some((_id, _fid, size, mtime)) => {
-                size != disk_size || mtime != disk_mtime
+            Some(record) => match local::file_changed_since_sync(
+                &self.db,
+                &record,
+                dest,
+                disk_size,
+                disk_mtime,
+                local::FileChangeTime::from_metadata(&md),
+            ) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    warn!(
+                        "cannot verify local conflict for {}: {}",
+                        dest.display(),
+                        error
+                    );
+                    true
+                }
             }
         }
     }
@@ -1345,50 +1397,83 @@ impl Engine {
     // Transfer workers
     // -----------------------------------------------------------------
 
+    /// Max transfers in flight at once. Downloads get priority over uploads
+    /// when slots are scarce.
+    const MAX_INFLIGHT_TRANSFERS: usize = 4;
+
     async fn transfer_loop(self: &Arc<Self>) {
+        let mut inflight = tokio::task::JoinSet::new();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             if matches!(*self.status.read().await, Status::Paused | Status::Tfa) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
             }
-            // Download first (higher priority), then upload.
-            let dl = {
-                let mut map = self.pending_downloads.write().await;
-                let item = map.iter().next().map(|(k, v)| (*k, v.clone()));
-                if let Some((fid, job)) = item {
-                    map.remove(&fid);
-                    Some(job)
-                } else {
-                    None
+            // Reap finished transfers.
+            while inflight.try_join_next().is_some() {}
+            // Fill free slots — downloads first, then uploads.
+            while inflight.len() < Self::MAX_INFLIGHT_TRANSFERS {
+                let dl = {
+                    let mut map = self.pending_downloads.write().await;
+                    let item = map.iter().next().map(|(k, v)| (*k, v.clone()));
+                    if let Some((fid, job)) = item {
+                        map.remove(&fid);
+                        Some(job)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(job) = dl {
+                    self.mark_syncing().await;
+                    let this = self.clone();
+                    inflight.spawn(async move {
+                        this.do_download(&job).await;
+                        this.recount_pending().await;
+                    });
+                    continue;
                 }
-            };
-            if let Some(job) = dl {
-                self.mark_syncing().await;
-                self.do_download(&job).await;
-                self.recount_pending().await;
-                continue;
+                let ul = {
+                    let mut map = self.pending_uploads.write().await;
+                    let item = map.iter().next().map(|(k, v)| (k.clone(), v.clone()));
+                    if let Some((path, job)) = item {
+                        map.remove(&path);
+                        Some(job)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(job) = ul {
+                    self.mark_syncing().await;
+                    let this = self.clone();
+                    inflight.spawn(async move {
+                        this.do_upload(&job).await;
+                        this.recount_pending().await;
+                    });
+                    continue;
+                }
+                break;
             }
-            let ul = {
-                let mut map = self.pending_uploads.write().await;
-                let item = map.iter().next().map(|(k, v)| (k.clone(), v.clone()));
-                if let Some((path, job)) = item {
-                    map.remove(&path);
-                    Some(job)
-                } else {
-                    None
-                }
-            };
-            if let Some(job) = ul {
-                self.mark_syncing().await;
-                self.do_upload(&job).await;
-                self.recount_pending().await;
-            } else {
-                // Nothing queued — drop back to connected.
-                let mut st = self.status.write().await;
-                if *st == Status::Syncing {
-                    *st = Status::Connected;
+            if inflight.is_empty() {
+                let dl_empty = self.pending_downloads.read().await.is_empty();
+                let ul_empty = self.pending_uploads.read().await.is_empty();
+                if dl_empty && ul_empty {
+                    // Nothing queued or running — drop back to connected
+                    // and sleep until a job arrives or the poll fires.
+                    let mut st = self.status.write().await;
+                    if *st == Status::Syncing {
+                        *st = Status::Connected;
+                    }
+                    drop(st);
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        self.transfer_notify.notified(),
+                    )
+                    .await;
+                    continue;
                 }
             }
+            // Slots full or a just-requeued job — yield so finished tasks
+            // are reaped and new jobs get picked up promptly.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
@@ -1411,6 +1496,7 @@ impl Engine {
                         .write()
                         .await
                         .insert(job.fileid, job.clone());
+                    self.transfer_notify.notify_one();
                     return;
                 }
             }
@@ -1447,6 +1533,17 @@ impl Engine {
                     warn!("download {}: set mtime failed: {}", job.path.display(), e);
                 }
                 info!("downloaded {} bytes -> {}", n, job.path.display());
+                let metadata = match std::fs::metadata(&job.path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        warn!(
+                            "download {}: cannot read local metadata: {}",
+                            job.path.display(),
+                            error
+                        );
+                        return;
+                    }
+                };
                 // Record localfile row.
                 let sf = local::load_sync_folders(&self.db)
                     .into_iter()
@@ -1467,6 +1564,7 @@ impl Engine {
                             job.size as i64,
                             job.mtime,
                             checksum.as_deref(),
+                            local::FileChangeTime::from_metadata(&metadata),
                         );
                     }
                 }
@@ -1488,6 +1586,7 @@ impl Engine {
                         .write()
                         .await
                         .insert(job.path.clone(), job.clone());
+                    self.transfer_notify.notify_one();
                     return;
                 }
             }
@@ -1497,15 +1596,29 @@ impl Engine {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        let folderid = self.upload_target_folder(&job.path, job.syncid).await;
-        let mtime = std::fs::metadata(&job.path).ok().and_then(|m| {
-            use std::os::unix::fs::MetadataExt;
-            Some(m.mtime())
-        });
+        let Some(folderid) = self.upload_target_folder(&job.path, job.syncid).await else {
+            // Couldn't resolve/create the remote folder chain — uploading to
+            // folderid 0 would dump the file at the account root. Drop the
+            // job; the next local scan re-queues it.
+            warn!(
+                "upload {}: cannot resolve remote folder, skipping",
+                job.path.display()
+            );
+            return;
+        };
+        let metadata = match std::fs::metadata(&job.path) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("upload {}: stat failed: {}", job.path.display(), e);
+                return;
+            }
+        };
+        use std::os::unix::fs::MetadataExt;
+        let mtime = Some(metadata.mtime());
         let ctime = mtime;
         // Streamed upload — the file isn't buffered fully in memory.
         match client
-            .upload_file_path(folderid.unwrap_or(0), &name, &job.path, mtime, ctime, false)
+            .upload_file_path(folderid, &name, &job.path, mtime, ctime, false)
             .await
         {
             Ok(md) => {
@@ -1546,13 +1659,20 @@ impl Engine {
             return;
         };
         let size = md.size.unwrap_or(0) as i64;
-        let mtime = std::fs::metadata(&job.path)
-            .ok()
-            .and_then(|m| {
-                use std::os::unix::fs::MetadataExt;
-                Some(m.mtime())
-            })
-            .unwrap_or(0);
+        let metadata = match std::fs::metadata(&job.path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                warn!(
+                    "upload {}: cannot read local metadata: {}",
+                    job.path.display(),
+                    error
+                );
+                return;
+            }
+        };
+        use std::os::unix::fs::MetadataExt;
+        let mtime = metadata.mtime();
+        let change_time = local::FileChangeTime::from_metadata(&metadata);
         let checksum = local::file_sha1(&job.path).ok();
         let _ = local::record_local_file(
             &self.db,
@@ -1567,6 +1687,7 @@ impl Engine {
             size,
             mtime,
             checksum.as_deref(),
+            change_time,
         );
         let _ = root;
     }
@@ -1577,7 +1698,9 @@ impl Engine {
             .into_iter()
             .find(|s| s.id == syncid)?;
         let root = PathBuf::from(&sf.localpath);
-        let base = sf.folderid.unwrap_or(0);
+        // folderid is NULL when the remote root was deleted (FK SET NULL) —
+        // uploading to id 0 would scatter files at the account root.
+        let base = sf.folderid?;
         if !local_path.starts_with(&root) {
             return Some(base);
         }

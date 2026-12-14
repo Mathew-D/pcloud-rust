@@ -47,7 +47,7 @@ pub async fn call(cmd: &str, args: Option<&str>) -> anyhow::Result<serde_json::V
     }
 }
 
-/// Map a human command line (e.g. `"sync list"`, `"crypto start hunter2"`)
+/// Map a human command line (e.g. `"sync list"`)
 /// to (cmd, args) and send it. Prints a human-readable result.
 pub async fn send_command_line(line: &str) -> anyhow::Result<()> {
     let (cmd, args) = parse_command(line)?;
@@ -77,7 +77,6 @@ fn print_help() {
     println!("  tfa <code>           Supply 2FA code");
     println!("  auth <password>      Supply account password");
     println!("  authsave <password>  Supply password and save it");
-    println!("  crypto start|stop    (unsupported)");
     println!("  finalize(f)          Stop the daemon");
     println!("  quit(q)              Exit");
 }
@@ -95,7 +94,6 @@ pub fn parse_command(line: &str) -> anyhow::Result<(String, Option<String>)> {
             let s = rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             ("sync", Some(s))
         }
-        "c" | "crypto" => ("crypto", Some(rest.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default())),
         "st" | "status" => return Ok(("status".into(), None)),
         "p" | "pending" => return Ok(("pending".into(), None)),
         "tfa" => return Ok(("tfa".into(), nonempty(rest_str))),
@@ -144,21 +142,6 @@ pub fn parse_command(line: &str) -> anyhow::Result<(String, Option<String>)> {
                     Ok(("sync_remove".into(), Some(target.to_string())))
                 }
                 other => anyhow::bail!("unknown sync command: {}", other),
-            }
-        }
-        "crypto" => {
-            let s = sub.unwrap_or_default();
-            match s.as_str() {
-                "start" => {
-                    // password may contain spaces → everything after "start"
-                    let pw = rest[1..].join(" ");
-                    if pw.is_empty() {
-                        anyhow::bail!("usage: crypto start <password>");
-                    }
-                    Ok(("crypto_start".into(), Some(pw)))
-                }
-                "stop" => Ok(("crypto_stop".into(), None)),
-                other => anyhow::bail!("unknown crypto command: {}", other),
             }
         }
         _ => unreachable!(),

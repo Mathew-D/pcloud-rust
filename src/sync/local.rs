@@ -14,7 +14,33 @@ pub struct LocalFile {
     pub name: String,
     pub size: u64,
     pub mtime: i64,
+    pub change_time: FileChangeTime,
     pub inode: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileChangeTime {
+    seconds: i64,
+    nanoseconds: i64,
+}
+
+impl FileChangeTime {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            seconds: metadata.ctime(),
+            nanoseconds: metadata.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalFileRecord {
+    pub id: i64,
+    pub fileid: Option<u64>,
+    pub size: i64,
+    pub mtime: i64,
+    pub checksum: Option<String>,
 }
 
 /// A local directory discovered during scan.
@@ -98,6 +124,7 @@ fn scan_dir(
                 name,
                 size: md.size(),
                 mtime: md.mtime(),
+                change_time: FileChangeTime::from_metadata(&md),
                 inode: md.ino(),
             });
         }
@@ -232,6 +259,7 @@ pub fn record_local_file(
     size: i64,
     mtime: i64,
     checksum: Option<&str>,
+    change_time: FileChangeTime,
 ) -> rusqlite::Result<i64> {
     db.with_conn(|c| {
         let existing: Option<i64> = c
@@ -241,40 +269,103 @@ pub fn record_local_file(
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(id) = existing {
+        let id = if let Some(id) = existing {
             c.execute(
                 "UPDATE localfile SET fileid=?1, hash=?2, size=?3, mtime=?4, checksum=?5 WHERE id=?6",
                 rusqlite::params![fileid, hash, size, mtime, checksum, id],
             )?;
-            return Ok(id);
-        }
+            id
+        } else {
+            c.execute(
+                "INSERT INTO localfile (localparentfolderid, fileid, hash, syncid, size, inode, mtime, mtimenative, name, checksum) \
+                 VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7,?8)",
+                rusqlite::params![local_parent_id, fileid, hash, syncid, size, mtime, name, checksum],
+            )?;
+            c.last_insert_rowid()
+        };
         c.execute(
-            "INSERT INTO localfile (localparentfolderid, fileid, hash, syncid, size, inode, mtime, mtimenative, name, checksum) \
-             VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7,?8)",
-            rusqlite::params![local_parent_id, fileid, hash, syncid, size, mtime, name, checksum],
+            "INSERT INTO pcloudrs_localfile_state (localfile_id, ctime_sec, ctime_nsec) \
+             VALUES (?1,?2,?3) ON CONFLICT(localfile_id) DO UPDATE SET \
+             ctime_sec=excluded.ctime_sec, ctime_nsec=excluded.ctime_nsec",
+            rusqlite::params![id, change_time.seconds, change_time.nanoseconds],
         )?;
-        Ok(c.last_insert_rowid())
+        Ok(id)
     })
 }
 
-/// Look up a synced local file row: returns (id, fileid, size, mtime).
+/// Look up a synced local file row.
 pub fn get_local_file(
     db: &Db,
     syncid: i64,
     local_parent_id: i64,
     rel_name: &str,
-) -> Option<(i64, Option<u64>, i64, i64)> {
+) -> Option<LocalFileRecord> {
     db.with_conn(|c| {
         c.query_row(
-            "SELECT id, fileid, size, mtime FROM localfile \
+            "SELECT id, fileid, size, mtime, checksum FROM localfile \
              WHERE syncid=?1 AND localparentfolderid=?2 AND name=?3",
             rusqlite::params![syncid, local_parent_id, rel_name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok(LocalFileRecord {
+                    id: r.get(0)?,
+                    fileid: r.get(1)?,
+                    size: r.get(2)?,
+                    mtime: r.get(3)?,
+                    checksum: r.get(4)?,
+                })
+            },
         )
         .optional()
     })
     .ok()
     .flatten()
+}
+
+pub fn file_changed_since_sync(
+    db: &Db,
+    record: &LocalFileRecord,
+    path: &Path,
+    size: u64,
+    mtime: i64,
+    change_time: FileChangeTime,
+) -> anyhow::Result<bool> {
+    if record.size != size as i64 || record.mtime != mtime {
+        return Ok(true);
+    }
+
+    let stored_change_time = db.with_conn(|c| {
+        c.query_row(
+            "SELECT ctime_sec, ctime_nsec FROM pcloudrs_localfile_state WHERE localfile_id=?1",
+            rusqlite::params![record.id],
+            |r| {
+                Ok(FileChangeTime {
+                    seconds: r.get(0)?,
+                    nanoseconds: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+    })?;
+    if let Some(stored) = stored_change_time {
+        return Ok(stored != change_time);
+    }
+
+    let Some(checksum) = record.checksum.as_deref() else {
+        return Ok(true);
+    };
+    if file_sha1(path)? != checksum {
+        return Ok(true);
+    }
+
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT OR REPLACE INTO pcloudrs_localfile_state (localfile_id, ctime_sec, ctime_nsec) \
+             VALUES (?1,?2,?3)",
+            rusqlite::params![record.id, change_time.seconds, change_time.nanoseconds],
+        )?;
+        Ok(())
+    })?;
+    Ok(false)
 }
 
 /// Remove a localfile row by sync+parent+name.
@@ -390,4 +481,121 @@ pub fn sync_local_dirs(db: &Db, syncid: i64) -> Vec<(i64, i64, Option<u64>, Stri
         Ok(rows)
     })
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn add_test_sync_rows(db: &Db) {
+        db.with_conn(|c| {
+            c.execute(
+                "INSERT INTO syncfolder (id, localpath, synctype, flags, inode, deviceid) \
+                 VALUES (1, '/tmp', 0, 0, 0, 0)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO localfolder (id, syncid, mtime, mtimenative, flags, taskcnt, name) \
+                 VALUES (1, 1, 0, 0, 0, 0, 'root')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn same_size_same_mtime_edit_is_detected_by_change_time() {
+        let db = Db::open_memory().unwrap();
+        add_test_sync_rows(&db);
+        let dir = std::env::temp_dir().join(format!(
+            "pcloudrs-local-change-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("item");
+        std::fs::write(&path, b"before").unwrap();
+        set_file_mtime(&path, 1_700_000_000).unwrap();
+        let original = std::fs::metadata(&path).unwrap();
+        let original_change_time = FileChangeTime::from_metadata(&original);
+        let id = record_local_file(
+            &db,
+            1,
+            1,
+            "item",
+            Some(42),
+            0,
+            original.len() as i64,
+            original.mtime(),
+            Some(&file_sha1(&path).unwrap()),
+            original_change_time,
+        )
+        .unwrap();
+        let record = get_local_file(&db, 1, 1, "item").unwrap();
+        assert_eq!(record.id, id);
+
+        // Rows created by older versions have no ctime entry; checksum lets
+        // us verify their content once and seed the new metadata safely.
+        db.with_conn(|c| {
+            c.execute(
+                "DELETE FROM pcloudrs_localfile_state WHERE localfile_id=?1",
+                rusqlite::params![id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!file_changed_since_sync(
+            &db,
+            &record,
+            &path,
+            original.len(),
+            original.mtime(),
+            original_change_time,
+        )
+        .unwrap());
+
+        std::fs::write(&path, b"change").unwrap();
+        set_file_mtime(&path, original.mtime()).unwrap();
+        let changed = std::fs::metadata(&path).unwrap();
+        let changed_time = FileChangeTime::from_metadata(&changed);
+        assert_eq!(changed.len(), original.len());
+        assert_eq!(changed.mtime(), original.mtime());
+        assert_ne!(changed_time, original_change_time);
+        assert!(file_changed_since_sync(
+            &db,
+            &record,
+            &path,
+            changed.len(),
+            changed.mtime(),
+            changed_time,
+        )
+        .unwrap());
+
+        // If a legacy row has no ctime entry and its contents changed, use
+        // the stored checksum rather than treating the new ctime as baseline.
+        db.with_conn(|c| {
+            c.execute(
+                "DELETE FROM pcloudrs_localfile_state WHERE localfile_id=?1",
+                rusqlite::params![id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(file_changed_since_sync(
+            &db,
+            &record,
+            &path,
+            changed.len(),
+            changed.mtime(),
+            changed_time,
+        )
+        .unwrap());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

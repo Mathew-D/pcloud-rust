@@ -191,7 +191,11 @@ impl PcloudFs {
                 crate::sync::remote::upsert_metadata(&self.db, &md)?;
                 let old_cache = self.cache_path_for(fid);
                 if old_cache.exists() {
-                    std::fs::copy(&old_cache, self.cache_path_for(new_fid))?;
+                    let new_cache = self.cache_path_for(new_fid);
+                    std::fs::copy(&old_cache, &new_cache)?;
+                    if let Some(mt) = md.modified.filter(|m| *m > 0) {
+                        let _ = crate::sync::local::set_file_mtime(&new_cache, mt);
+                    }
                 }
                 if let Err(e) = self.run_remote(client.delete_file(fid))? {
                     anyhow::bail!(
@@ -401,10 +405,27 @@ impl PcloudFs {
     }
 
     /// Download remote file content into the cache; returns cache path.
+    /// A cached file is fresh only while its size+mtime match the `file`
+    /// row — remote "modify" diff events update that row, so a mismatch
+    /// means the cache holds pre-change bytes.
+    fn cache_is_fresh(&self, fileid: u64, path: &Path) -> bool {
+        let Some((_, _, size, mtime)) = self.file_row(fileid) else {
+            return false;
+        };
+        let Ok(md) = std::fs::metadata(path) else {
+            return false;
+        };
+        use std::os::unix::fs::MetadataExt;
+        md.size() == size.max(0) as u64 && md.mtime() == mtime
+    }
+
     fn ensure_cached(&self, fileid: u64) -> Option<PathBuf> {
         let path = self.cache_path_for(fileid);
         if path.exists() {
-            return Some(path);
+            if self.cache_is_fresh(fileid, &path) {
+                return Some(path);
+            }
+            let _ = std::fs::remove_file(&path);
         }
         // Serialize downloads per fileid; the loser re-checks and reuses the
         // winner's cache file instead of writing to the same .part path.
@@ -417,7 +438,10 @@ impl PcloudFs {
             .clone();
         let _guard = lock.lock().unwrap();
         if path.exists() {
-            return Some(path);
+            if self.cache_is_fresh(fileid, &path) {
+                return Some(path);
+            }
+            let _ = std::fs::remove_file(&path);
         }
         let client = self
             .engine
@@ -447,6 +471,13 @@ impl PcloudFs {
         .join()
         .ok()??;
         let _ = res;
+        // Stamp the cache with the remote mtime so cache_is_fresh can
+        // detect later remote modifications.
+        if let Some((_, _, _, mtime)) = self.file_row(fileid) {
+            if mtime > 0 {
+                let _ = crate::sync::local::set_file_mtime(&dest, mtime);
+            }
+        }
         debug!("cached remote file {}", fileid);
         self.enforce_cache_limit();
         Some(dest)
@@ -619,7 +650,11 @@ impl PcloudFs {
         }
         let remote_cache = self.cache_path_for(fid);
         if path != remote_cache {
-            std::fs::copy(path, remote_cache)?;
+            std::fs::copy(path, &remote_cache)?;
+        }
+        // Stamp with the remote mtime so cache_is_fresh matches the file row.
+        if let Some(mt) = md.modified.filter(|m| *m > 0).or(mtime.filter(|m| *m > 0)) {
+            let _ = crate::sync::local::set_file_mtime(&remote_cache, mt);
         }
         self.enforce_cache_limit();
         info!("upload_cache ok: size={:?}", md.size);
@@ -759,6 +794,7 @@ fn set_path_len(path: &Path, len: u64) -> std::io::Result<()> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)?
         .set_len(len)
 }
@@ -1504,6 +1540,7 @@ impl Filesystem for PcloudFs {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&path)
             {
                 warn!("open {}: {}", path.display(), e);
