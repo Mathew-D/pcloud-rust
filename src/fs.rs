@@ -923,6 +923,7 @@ impl Filesystem for PcloudFs {
                                     reply.error(libc::EIO);
                                     return;
                                 }
+                                let _ = std::fs::remove_file(&tmp);
                             }
                         }
                     }
@@ -1699,6 +1700,24 @@ impl Filesystem for PcloudFs {
                     warn!("release upload failed: {e}");
                     reply.error(libc::EIO);
                     return;
+                }
+                // The staging tmp is redundant once uploaded — but only
+                // delete it when no other handle/local obj still uses it
+                // (dup opens of one local file share the staging path).
+                let tmp_dir = self.cache_root.join("tmp");
+                if h.path.starts_with(&tmp_dir) {
+                    let referenced = self
+                        .handles
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .any(|o| o.path == h.path)
+                        || self.local_objs.lock().unwrap().values().any(|o| {
+                            matches!(o, LocalObj::NewFile { cache, .. } if *cache == h.path)
+                        });
+                    if !referenced {
+                        let _ = std::fs::remove_file(&h.path);
+                    }
                 }
             }
         }
