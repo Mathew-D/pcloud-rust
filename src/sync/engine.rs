@@ -270,6 +270,22 @@ impl Engine {
         self.fuse_uploads.lock().unwrap().contains_key(path)
     }
 
+    /// Fileid of the most recent completed upload for `path` that the
+    /// filesystem hasn't drained yet, if any.
+    fn fuse_done_fileid(&self, path: &Path) -> Option<u64> {
+        self.fuse_done
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|d| match d {
+                FuseUploadDone::Ok {
+                    path: p, fileid, ..
+                } if p == path => Some(*fileid),
+                _ => None,
+            })
+    }
+
     /// Drain completed FUSE uploads for the filesystem to apply.
     pub fn take_fuse_done(&self) -> Vec<FuseUploadDone> {
         self.fuse_done
@@ -1886,13 +1902,24 @@ impl Engine {
             }
         }
         loop {
-            let (spec, target) = {
+            let (mut spec, target) = {
                 let map = self.fuse_uploads.lock().unwrap();
                 match map.get(&path) {
                     Some(j) => (j.spec.clone(), j.enqueued),
                     None => return,
                 }
             };
+            // A previous upload for this path may have completed after the
+            // FUSE side resolved the target but before this pass started —
+            // its fileid sits undrained in fuse_done. Uploading with
+            // no_overwrite now would create a "name (1)" duplicate, so
+            // retarget as an overwrite of that file instead.
+            if spec.remote_fileid.is_none() {
+                if let Some(fid) = self.fuse_done_fileid(&path) {
+                    spec.remote_fileid = Some(fid);
+                    spec.no_overwrite = false;
+                }
+            }
             let result = self.do_fuse_upload(&spec).await;
             let mut rerun = false;
             {
