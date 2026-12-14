@@ -13,6 +13,8 @@ pub struct PCloudConfig {
     pub mount_point: String,
     #[serde(default = "default_cache_gb")]
     pub cache_size_gb: u64,
+    #[serde(default = "default_max_inflight")]
+    pub max_inflight: u64,
     #[serde(default)]
     pub log_path: String,
     #[serde(default = "default_log_level")]
@@ -26,6 +28,9 @@ pub struct PCloudConfig {
 fn default_cache_gb() -> u64 {
     5
 }
+fn default_max_inflight() -> u64 {
+    4
+}
 fn default_log_level() -> String {
     "INFO".to_string()
 }
@@ -35,6 +40,7 @@ impl Default for PCloudConfig {
         Self {
             mount_point: String::new(),
             cache_size_gb: default_cache_gb(),
+            max_inflight: default_max_inflight(),
             log_path: String::new(),
             log_level: default_log_level(),
             save_password: false,
@@ -97,6 +103,9 @@ impl PCloudConfig {
         if self.cache_size_gb > 0 {
             cmd.arg("--cache-size").arg(self.cache_size_gb.to_string());
         }
+        if self.max_inflight > 0 {
+            cmd.arg("--max-inflight").arg(self.max_inflight.to_string());
+        }
         if !self.log_path.is_empty() {
             cmd.arg("--log-path")
                 .arg(crate::paths::expand_tilde(&self.log_path));
@@ -125,6 +134,7 @@ mod tests {
         let config = PCloudConfig {
             mount_point: "/tmp/example".into(),
             cache_size_gb: 0,
+            max_inflight: 8,
             log_path: "/tmp/example.log".into(),
             log_level: "DEBUG".into(),
             save_password: true,
@@ -156,7 +166,7 @@ mod tests {
         config.apply_to_command(&mut cmd);
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args[1], home.join("drive").as_os_str());
-        assert_eq!(args[5], home.join("logs/debug.log").as_os_str());
+        assert_eq!(args[7], home.join("logs/debug.log").as_os_str());
         assert_eq!(crate::paths::expand_tilde("~"), home);
         assert_eq!(
             crate::paths::expand_tilde("~other/path"),

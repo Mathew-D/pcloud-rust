@@ -75,6 +75,58 @@ struct UploadJob {
     syncid: i64,
 }
 
+/// Result delivered to a FUSE fsync waiter: the new remote fileid.
+pub type FuseUploadResult = Result<u64, String>;
+
+/// Everything needed to upload one FUSE-staged file. The target folder
+/// and name are resolved by the filesystem at enqueue time — it owns the
+/// inode → remote-folder mapping.
+#[derive(Clone)]
+pub struct FuseUploadSpec {
+    /// Staging file to upload (`Cache/fs/tmp/…`).
+    pub path: PathBuf,
+    /// FUSE inode that produced the write (for wait lookups).
+    pub ino: u64,
+    pub parent_fid: u64,
+    pub name: String,
+    /// Existing remote file being overwritten, if any.
+    pub remote_fileid: Option<u64>,
+    /// Rename-if-exists semantics for brand-new files.
+    pub no_overwrite: bool,
+}
+
+/// A queued or in-flight FUSE upload — one job per staging path.
+/// Enqueues arriving while a pass runs bump `enqueued` and trigger a
+/// rerun, since the upload reads the file live and may have missed the
+/// newest writes.
+struct FuseUploadJob {
+    spec: FuseUploadSpec,
+    /// Total enqueues seen for this path.
+    enqueued: u64,
+    running: bool,
+    /// Set once a worker has begun driving this job — prevents a second
+    /// driver from racing the same path.
+    started: bool,
+    /// (enqueue serial, waiter) — resolved once a pass covers the serial.
+    waiters: Vec<(u64, tokio::sync::oneshot::Sender<FuseUploadResult>)>,
+}
+
+/// Post-upload bookkeeping handed back to the filesystem. The FUSE side
+/// applies it lazily on subsequent ops via `take_fuse_done` — the engine
+/// can't touch FUSE inode state directly.
+pub enum FuseUploadDone {
+    Ok {
+        path: PathBuf,
+        old_fileid: Option<u64>,
+        fileid: u64,
+        remote_mtime: Option<i64>,
+    },
+    Err {
+        path: PathBuf,
+        error: String,
+    },
+}
+
 pub struct Engine {
     cfg: Config,
     db: Arc<Db>,
@@ -84,6 +136,11 @@ pub struct Engine {
     diffid: RwLock<u64>,
     pending_downloads: RwLock<HashMap<u64, DownloadJob>>,
     pending_uploads: RwLock<HashMap<PathBuf, UploadJob>>,
+    /// FUSE-triggered uploads keyed by staging path. std Mutex — only
+    /// ever held for map operations, never across .await.
+    fuse_uploads: std::sync::Mutex<HashMap<PathBuf, FuseUploadJob>>,
+    /// Completed FUSE uploads awaiting application by the filesystem.
+    fuse_done: std::sync::Mutex<std::collections::VecDeque<FuseUploadDone>>,
     pending: AtomicU64,
     ignore: IgnoreRules,
     shutdown: tokio::sync::Notify,
@@ -133,6 +190,8 @@ impl Engine {
             diffid: RwLock::new(0),
             pending_downloads: RwLock::new(HashMap::new()),
             pending_uploads: RwLock::new(HashMap::new()),
+            fuse_uploads: std::sync::Mutex::new(HashMap::new()),
+            fuse_done: std::sync::Mutex::new(std::collections::VecDeque::new()),
             pending: AtomicU64::new(0),
             ignore,
             shutdown: tokio::sync::Notify::new(),
@@ -150,6 +209,76 @@ impl Engine {
         &self.client
     }
 
+    // -----------------------------------------------------------------
+    // FUSE upload queue
+    // -----------------------------------------------------------------
+
+    /// Queue an upload of a FUSE staging file. Returns a receiver that
+    /// resolves with the new remote fileid once an upload pass covering
+    /// this enqueue completes. Safe to call from the FUSE dispatch
+    /// thread — never blocks.
+    pub fn enqueue_fuse_upload(
+        &self,
+        spec: FuseUploadSpec,
+    ) -> tokio::sync::oneshot::Receiver<FuseUploadResult> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut map = self.fuse_uploads.lock().unwrap();
+            let job = map.entry(spec.path.clone()).or_insert_with(|| {
+                FuseUploadJob {
+                    spec: spec.clone(),
+                    enqueued: 0,
+                    running: false,
+                    started: false,
+                    waiters: Vec::new(),
+                }
+            });
+            job.enqueued += 1;
+            job.waiters.push((job.enqueued, tx));
+        }
+        self.transfer_notify.notify_one();
+        rx
+    }
+
+    /// Attach a waiter to the in-flight/queued upload for `path`, if one
+    /// exists. Used by fsync on a clean handle and by unlink/rename to
+    /// wait out an upload before deleting the inode.
+    pub fn fuse_wait_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<tokio::sync::oneshot::Receiver<FuseUploadResult>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut map = self.fuse_uploads.lock().unwrap();
+        let job = map.get_mut(path)?;
+        job.waiters.push((job.enqueued, tx));
+        Some(rx)
+    }
+
+    /// Staging path of any queued/running upload produced by `ino`.
+    pub fn fuse_upload_path_for_ino(&self, ino: u64) -> Option<PathBuf> {
+        self.fuse_uploads
+            .lock()
+            .unwrap()
+            .values()
+            .find(|j| j.spec.ino == ino)
+            .map(|j| j.spec.path.clone())
+    }
+
+    /// Whether an upload for `path` is queued or in flight — the FUSE
+    /// side must not delete the staging file while this is true.
+    pub fn fuse_upload_active(&self, path: &Path) -> bool {
+        self.fuse_uploads.lock().unwrap().contains_key(path)
+    }
+
+    /// Drain completed FUSE uploads for the filesystem to apply.
+    pub fn take_fuse_done(&self) -> Vec<FuseUploadDone> {
+        self.fuse_done
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+
     pub fn status(&self) -> Arc<RwLock<Status>> {
         self.status.clone()
     }
@@ -161,7 +290,8 @@ impl Engine {
     async fn recount_pending(&self) {
         let dl = self.pending_downloads.read().await.len();
         let ul = self.pending_uploads.read().await.len();
-        self.pending.store((dl + ul) as u64, Ordering::Relaxed);
+        let fuse = self.fuse_uploads.lock().unwrap().len();
+        self.pending.store((dl + ul + fuse) as u64, Ordering::Relaxed);
     }
 
     pub async fn pause(&self) {
@@ -1420,9 +1550,12 @@ impl Engine {
     // Transfer workers
     // -----------------------------------------------------------------
 
-    /// Max transfers in flight at once. Downloads get priority over uploads
-    /// when slots are scarce.
-    const MAX_INFLIGHT_TRANSFERS: usize = 4;
+    /// Transfers in flight at once (downloads, FUSE uploads, and sync
+    /// uploads share the budget). Downloads get priority when slots are
+    /// scarce, then FUSE uploads, then sync-folder uploads.
+    fn max_inflight(&self) -> usize {
+        self.cfg.max_inflight.max(1)
+    }
 
     async fn transfer_loop(self: &Arc<Self>) {
         let mut inflight = tokio::task::JoinSet::new();
@@ -1433,8 +1566,9 @@ impl Engine {
             }
             // Reap finished transfers.
             while inflight.try_join_next().is_some() {}
-            // Fill free slots — downloads first, then uploads.
-            while inflight.len() < Self::MAX_INFLIGHT_TRANSFERS {
+            // Fill free slots — downloads first, then FUSE uploads, then
+            // sync-folder uploads.
+            while inflight.len() < self.max_inflight() {
                 let dl = {
                     let mut map = self.pending_downloads.write().await;
                     let item = map.iter().next().map(|(k, v)| (*k, v.clone()));
@@ -1450,6 +1584,25 @@ impl Engine {
                     let this = self.clone();
                     inflight.spawn(async move {
                         this.do_download(&job).await;
+                        this.recount_pending().await;
+                    });
+                    continue;
+                }
+                // Next queued FUSE upload (one per staging path).
+                let fuse_path = {
+                    let mut map = self.fuse_uploads.lock().unwrap();
+                    map.iter_mut()
+                        .find(|(_, j)| !j.running)
+                        .map(|(p, j)| {
+                            j.running = true;
+                            p.clone()
+                        })
+                };
+                if let Some(path) = fuse_path {
+                    self.mark_syncing().await;
+                    let this = self.clone();
+                    inflight.spawn(async move {
+                        this.run_fuse_upload(path).await;
                         this.recount_pending().await;
                     });
                     continue;
@@ -1713,6 +1866,133 @@ impl Engine {
             change_time,
         );
         let _ = root;
+    }
+
+    /// Drive one FUSE upload job to completion, rerunning when writes
+    /// arrive mid-upload. Waiters are resolved per pass; the job leaves
+    /// the map once every enqueue is covered (or on failure).
+    pub(crate) async fn run_fuse_upload(self: &Arc<Self>, path: PathBuf) {
+        {
+            let mut map = self.fuse_uploads.lock().unwrap();
+            match map.get_mut(&path) {
+                Some(j) => {
+                    if j.started {
+                        return;
+                    }
+                    j.started = true;
+                    j.running = true;
+                }
+                None => return,
+            }
+        }
+        loop {
+            let (spec, target) = {
+                let map = self.fuse_uploads.lock().unwrap();
+                match map.get(&path) {
+                    Some(j) => (j.spec.clone(), j.enqueued),
+                    None => return,
+                }
+            };
+            let result = self.do_fuse_upload(&spec).await;
+            let mut rerun = false;
+            {
+                let mut map = self.fuse_uploads.lock().unwrap();
+                let Some(job) = map.get_mut(&path) else {
+                    return;
+                };
+                match &result {
+                    Ok((fid, remote_mtime)) => {
+                        // Resolve waiters this pass covers.
+                        let mut i = 0;
+                        while i < job.waiters.len() {
+                            if job.waiters[i].0 <= target {
+                                let (_, tx) = job.waiters.remove(i);
+                                let _ = tx.send(Ok(*fid));
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        self.fuse_done
+                            .lock()
+                            .unwrap()
+                            .push_back(FuseUploadDone::Ok {
+                                path: path.clone(),
+                                old_fileid: spec.remote_fileid,
+                                fileid: *fid,
+                                remote_mtime: *remote_mtime,
+                            });
+                        if job.enqueued > target {
+                            // Writes landed mid-upload — the pass may have
+                            // missed them. Upload again as an overwrite of
+                            // the file we just created.
+                            job.spec.remote_fileid = Some(*fid);
+                            job.spec.no_overwrite = false;
+                            rerun = true;
+                        } else {
+                            map.remove(&path);
+                        }
+                    }
+                    Err(e) => {
+                        for (_, tx) in job.waiters.drain(..) {
+                            let _ = tx.send(Err(e.clone()));
+                        }
+                        self.fuse_done
+                            .lock()
+                            .unwrap()
+                            .push_back(FuseUploadDone::Err {
+                                path: path.clone(),
+                                error: e.clone(),
+                            });
+                        map.remove(&path);
+                    }
+                }
+            }
+            if !rerun {
+                break;
+            }
+        }
+    }
+
+    /// One upload pass for a FUSE staging file. Returns the new remote
+    /// fileid and its remote mtime.
+    async fn do_fuse_upload(
+        &self,
+        spec: &FuseUploadSpec,
+    ) -> Result<(u64, Option<i64>), String> {
+        let client = self
+            .client
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "not authenticated".to_string())?;
+        let fmeta = std::fs::metadata(&spec.path)
+            .map_err(|e| format!("stat {}: {e}", spec.path.display()))?;
+        use std::os::unix::fs::MetadataExt;
+        let mtime = Some(fmeta.mtime());
+        let md = client
+            .upload_file_path(
+                spec.parent_fid,
+                &spec.name,
+                &spec.path,
+                mtime,
+                mtime,
+                spec.no_overwrite,
+            )
+            .await
+            .map_err(|e| format!("upload {}: {e}", spec.path.display()))?;
+        let fid = md
+            .file_id()
+            .ok_or_else(|| "upload response missing file id".to_string())?;
+        if md.name.as_deref() != Some(spec.name.as_str()) {
+            return Err(format!(
+                "upload name conflict; uploaded copy retained as {:?}",
+                md.name
+            ));
+        }
+        remote::upsert_metadata(&self.db, &md)
+            .map_err(|e| format!("upsert_metadata: {e}"))?;
+        info!("fuse uploaded {} -> fileid {}", spec.path.display(), fid);
+        Ok((fid, md.modified.filter(|m| *m > 0).or(mtime)))
     }
 
     /// Remote folderid that a local path inside sync `syncid` maps to.

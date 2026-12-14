@@ -49,6 +49,8 @@ pub struct Config {
     pub trusted_device: bool,
     pub api_base: String,
     pub cache_size_mb: u64,
+    /// Max concurrent transfers (downloads + uploads). Default 4.
+    pub max_inflight: usize,
     pub log_level: String,
     pub log_path: Option<PathBuf>,
     pub fs_event_log: Option<PathBuf>,
@@ -78,6 +80,10 @@ impl Default for Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1024),
+            max_inflight: std::env::var("PCLOUD_MAX_INFLIGHT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4),
             log_level: std::env::var("PCLOUD_LOG_LEVEL")
                 .ok()
                 .unwrap_or_else(|| "info".into()),

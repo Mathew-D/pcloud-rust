@@ -94,6 +94,11 @@ fn build_window(app: &Application) {
         .width_chars(8)
         .input_purpose(gtk::InputPurpose::Digits)
         .build();
+    let transfers = Entry::builder()
+        .text(config.max_inflight.to_string())
+        .width_chars(8)
+        .input_purpose(gtk::InputPurpose::Digits)
+        .build();
     let (storage, storage_content) = section("Storage");
     storage_content.append(&row(
         "Mount point",
@@ -104,6 +109,11 @@ fn build_window(app: &Application) {
         "Cache size (GB)",
         "Set to 0 to use the daemon default.",
         &cache,
+    ));
+    storage_content.append(&row(
+        "Parallel transfers",
+        "Maximum simultaneous downloads and uploads (1 or more).",
+        &transfers,
     ));
     content.append(&storage);
 
@@ -163,6 +173,14 @@ fn build_window(app: &Application) {
                 return;
             }
         };
+        let max_inflight = match transfers.text().parse::<u64>() {
+            Ok(value) if value >= 1 => value,
+            _ => {
+                error.set_text("Parallel transfers must be a whole number of 1 or more.");
+                error.set_visible(true);
+                return;
+            }
+        };
         let Some(level) = log_level.active_id() else {
             error.set_text("Choose a log level.");
             error.set_visible(true);
@@ -171,6 +189,7 @@ fn build_window(app: &Application) {
         let updated = PCloudConfig {
             mount_point: mount.text().to_string(),
             cache_size_gb,
+            max_inflight,
             log_level: level.to_string(),
             log_path: log_path.text().to_string(),
             save_password: save_password.is_active(),

@@ -24,7 +24,7 @@ use fuser::{
 use rusqlite::OptionalExtension;
 
 use crate::db::Db;
-use crate::sync::engine::Engine;
+use crate::sync::engine::{Engine, FuseUploadDone, FuseUploadResult, FuseUploadSpec};
 use crate::{debug, info, warn};
 
 const TTL: Duration = Duration::from_secs(30);
@@ -106,6 +106,14 @@ impl PcloudFs {
     fn with_cache_root(engine: Arc<Engine>, db: Arc<Db>, cache_root: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(cache_root.join("files"));
         let _ = std::fs::create_dir_all(cache_root.join("tmp"));
+        // Staging files from a previous run are unreachable — handles and
+        // local_objs are in-memory — so sweep them now rather than letting
+        // them linger until the 24h cleaner.
+        if let Ok(rd) = std::fs::read_dir(cache_root.join("tmp")) {
+            for entry in rd.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         crate::log::init_fs_events(engine.config().fs_event_log.clone());
         let cache_limit = engine.config().cache_size_mb.saturating_mul(1024 * 1024);
         let mut ino_map = HashMap::new();
@@ -563,27 +571,16 @@ impl PcloudFs {
         }
     }
 
-    /// Run an async upload on a private current-thread runtime.
-    fn upload_blocking(&self, path: &Path, remote_fileid: Option<u64>) -> anyhow::Result<()> {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                warn!("upload runtime: {}", e);
-                return Err(e.into());
-            }
-        };
-        rt.block_on(self.upload_cache(path, remote_fileid))
-    }
-
-    /// Upload `path` to pCloud and update the DB.
-    async fn upload_cache(&self, path: &Path, remote_fileid: Option<u64>) -> anyhow::Result<()> {
-        // Resolve target folder + name.
-        let (parent_fid, name) = if let Some(fid) = remote_fileid {
+    /// Resolve the remote destination for an upload of `path`.
+    /// Returns (parent_folderid, name, no_overwrite).
+    fn resolve_upload_target(
+        &self,
+        path: &Path,
+        remote_fileid: Option<u64>,
+    ) -> anyhow::Result<(u64, String, bool)> {
+        if let Some(fid) = remote_fileid {
             match self.file_row(fid) {
-                Some((p, n, _, _)) => (p, n),
+                Some((p, n, _, _)) => Ok((p, n, false)),
                 None => anyhow::bail!("remote file {fid} is missing from the index"),
             }
         } else {
@@ -604,62 +601,131 @@ impl PcloudFs {
                 }
             }
             match found {
-                Some(v) => v,
+                Some((p, n)) => Ok((p, n, true)),
                 None => anyhow::bail!("local upload is missing from the index"),
             }
-        };
-        let fmeta = std::fs::metadata(path)?;
-        let mtime = {
-            use std::os::unix::fs::MetadataExt;
-            Some(fmeta.mtime())
-        };
-        let client = self.client()?;
-        info!(
-            "upload_cache: path={} parent_fid={} name={:?} bytes={}",
-            path.display(),
+        }
+    }
+
+    /// Queue an async upload of `path` on the engine's transfer workers.
+    /// Returns a receiver resolving with the new remote fileid.
+    fn enqueue_upload_path(
+        &self,
+        path: &Path,
+        remote_fileid: Option<u64>,
+        ino: u64,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<FuseUploadResult>> {
+        let (parent_fid, name, no_overwrite) =
+            self.resolve_upload_target(path, remote_fileid)?;
+        Ok(self.engine.enqueue_fuse_upload(FuseUploadSpec {
+            path: path.to_path_buf(),
+            ino,
             parent_fid,
             name,
-            fmeta.len()
-        );
-        // Streamed upload — no full-file buffer. New files use
-        // rename-if-exists so a racing remote create can't be clobbered.
-        let md = client
-            .upload_file_path(
-                parent_fid,
-                &name,
-                path,
-                mtime,
-                mtime,
-                remote_fileid.is_none(),
-            )
-            .await?;
-        let fid = md
-            .file_id()
-            .ok_or_else(|| anyhow::anyhow!("upload response missing file id"))?;
-        crate::sync::remote::upsert_metadata(&self.db, &md)?;
-        if md.name.as_deref() != Some(name.as_str()) {
-            anyhow::bail!(
-                "upload name conflict; uploaded copy retained as {:?}",
-                md.name
-            );
+            remote_fileid,
+            no_overwrite,
+        }))
+    }
+
+    /// Take the dirty flag off `fh` and queue its upload. Returns the
+    /// completion receiver, or None when the handle wasn't dirty.
+    fn enqueue_handle_upload(
+        &self,
+        fh: u64,
+        ino: u64,
+    ) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<FuseUploadResult>>> {
+        let Some((path, remote_fileid)) = self.take_dirty(fh) else {
+            return Ok(None);
+        };
+        self.enqueue_upload_path(&path, remote_fileid, ino).map(Some)
+    }
+
+    /// Record an enqueue failure on the handle so later ops see EIO.
+    fn fail_handle(&self, fh: u64, e: &anyhow::Error) {
+        if let Some(h) = self.handles.lock().unwrap().get_mut(&fh) {
+            h.upload_error = Some(e.to_string());
         }
-        if let Some(old) = remote_fileid.filter(|old| *old != fid) {
-            self.db.execute("DELETE FROM file WHERE id=?1", &[&old])?;
-            // The old fileid's cache entry is orphaned — drop it.
-            let _ = std::fs::remove_file(self.cache_path_for(old));
+    }
+
+    /// Remove a staging tmp file once no handle or local object still
+    /// references it. Restricted to `tmp/` so cache files are never hit.
+    fn cleanup_staging(&self, path: &Path) {
+        let tmp_dir = self.cache_root.join("tmp");
+        if !path.starts_with(&tmp_dir) {
+            return;
         }
-        let remote_cache = self.cache_path_for(fid);
-        if path != remote_cache {
-            std::fs::copy(path, &remote_cache)?;
+        let referenced = self
+            .handles
+            .lock()
+            .unwrap()
+            .values()
+            .any(|o| o.path == path)
+            || self.local_objs.lock().unwrap().values().any(|o| {
+                matches!(o, LocalObj::NewFile { cache, .. } if *cache == path)
+            });
+        if !referenced {
+            let _ = std::fs::remove_file(path);
         }
-        // Stamp with the remote mtime so cache_is_fresh matches the file row.
-        if let Some(mt) = md.modified.filter(|m| *m > 0).or(mtime.filter(|m| *m > 0)) {
-            let _ = crate::sync::local::set_file_mtime(&remote_cache, mt);
+    }
+
+    /// Apply completed FUSE uploads reported by the engine: copy the
+    /// staging file into the `files/` cache, fix up inode mappings, and
+    /// surface failures on open handles. Called at the top of FUSE ops.
+    fn drain_fuse_done(&self) {
+        for done in self.engine.take_fuse_done() {
+            match done {
+                FuseUploadDone::Ok {
+                    path,
+                    old_fileid,
+                    fileid,
+                    remote_mtime,
+                } => {
+                    let remote_cache = self.cache_path_for(fileid);
+                    if path != remote_cache {
+                        if let Err(e) = std::fs::copy(&path, &remote_cache) {
+                            warn!(
+                                "fuse upload cache copy {} -> {}: {}",
+                                path.display(),
+                                remote_cache.display(),
+                                e
+                            );
+                        }
+                    }
+                    if let Some(mt) = remote_mtime {
+                        let _ = crate::sync::local::set_file_mtime(&remote_cache, mt);
+                    }
+                    if let Some(old) = old_fileid.filter(|o| *o != fileid) {
+                        let _ = self
+                            .db
+                            .execute("DELETE FROM file WHERE id=?1", &[&old]);
+                        let _ = std::fs::remove_file(self.cache_path_for(old));
+                    }
+                    self.promote_local(&path, old_fileid, fileid);
+                    self.enforce_cache_limit();
+                    self.cleanup_staging(&path);
+                }
+                FuseUploadDone::Err { path, error } => {
+                    for h in self.handles.lock().unwrap().values_mut() {
+                        if h.path == path {
+                            h.upload_error = Some(error.clone());
+                        }
+                    }
+                }
+            }
         }
-        self.enforce_cache_limit();
-        info!("upload_cache ok: size={:?}", md.size);
-        self.promote_local(path, remote_fileid, fid);
-        Ok(())
+    }
+
+    /// If `ino` has an upload queued or in flight, wait for it and apply
+    /// the result. Prevents unlink/rename from racing an upload into a
+    /// zombie remote file.
+    fn wait_upload_for_ino(&self, ino: u64) {
+        let Some(path) = self.engine.fuse_upload_path_for_ino(ino) else {
+            return;
+        };
+        if let Some(rx) = self.engine.fuse_wait_for_path(&path) {
+            let _ = self.run_remote(rx);
+        }
+        self.drain_fuse_done();
     }
 
     /// Keep the inode returned by create valid after the upload.
@@ -708,6 +774,7 @@ impl PcloudFs {
     /// Delete an inode's backing object (remote file/folder or local upload
     /// staging file). Used by rename-replace and mirrors unlink/rmdir.
     fn destroy_inode(&self, ino: u64) -> anyhow::Result<()> {
+        self.wait_upload_for_ino(ino);
         match self.kind_of(ino) {
             Some(InoKind::File(fid)) => {
                 let client = self.client()?;
@@ -765,27 +832,6 @@ impl PcloudFs {
         h.dirty = false;
         Some((h.path.clone(), h.remote_fileid))
     }
-
-    fn sync_handle(&self, fh: u64) -> anyhow::Result<()> {
-        {
-            let handles = self.handles.lock().unwrap();
-            let handle = handles
-                .get(&fh)
-                .ok_or_else(|| anyhow::anyhow!("unknown file handle"))?;
-            if let Some(error) = &handle.upload_error {
-                anyhow::bail!("{error}");
-            }
-        }
-        if let Some((path, remote_fileid)) = self.take_dirty(fh) {
-            if let Err(e) = self.upload_blocking(&path, remote_fileid) {
-                if let Some(handle) = self.handles.lock().unwrap().get_mut(&fh) {
-                    handle.upload_error = Some(e.to_string());
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Truncate/extend a file at `path` to `len` bytes.
@@ -830,6 +876,7 @@ fn time_or_now_unix(t: &TimeOrNow) -> i64 {
 
 impl Filesystem for PcloudFs {
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        self.drain_fuse_done();
         match self.lookup_child(parent, name) {
             Some(ino) => match self.attr_for(ino) {
                 Some(attr) => reply.entry(&TTL, &attr, 0),
@@ -840,6 +887,7 @@ impl Filesystem for PcloudFs {
     }
 
     fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
+        self.drain_fuse_done();
         match self.attr_for(ino) {
             Some(attr) => reply.attr(&TTL, &attr),
             None => reply.error(libc::ENOENT),
@@ -847,6 +895,7 @@ impl Filesystem for PcloudFs {
     }
 
     fn access(&mut self, _req: &Request, ino: u64, _mask: i32, reply: ReplyEmpty) {
+        self.drain_fuse_done();
         // Single-user FUSE mount — existence is the only check we can do.
         if self.attr_for(ino).is_some() {
             reply.ok();
@@ -873,6 +922,7 @@ impl Filesystem for PcloudFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        self.drain_fuse_done();
         if let Some(new_size) = size {
             // Prefer open handle.
             let mut handled = false;
@@ -918,12 +968,16 @@ impl Filesystem for PcloudFs {
                             if std::fs::copy(&cache, &tmp).is_ok()
                                 && set_path_len(&tmp, new_size).is_ok()
                             {
-                                if let Err(e) = self.upload_blocking(&tmp, Some(fid)) {
+                                // Queue the truncation upload — it lands
+                                // asynchronously like any other write.
+                                if let Err(e) =
+                                    self.enqueue_upload_path(&tmp, Some(fid), ino)
+                                {
                                     warn!("truncate upload failed: {e}");
+                                    let _ = std::fs::remove_file(&tmp);
                                     reply.error(libc::EIO);
                                     return;
                                 }
-                                let _ = std::fs::remove_file(&tmp);
                             }
                         }
                     }
@@ -1000,6 +1054,7 @@ impl Filesystem for PcloudFs {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        self.drain_fuse_done();
         let mut entries: Vec<(u64, FileType, String)> = vec![
             (ino, FileType::Directory, ".".into()),
             (self.parent_ino(ino).unwrap_or(ROOT_INO), FileType::Directory, "..".into()),
@@ -1095,6 +1150,7 @@ impl Filesystem for PcloudFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        self.drain_fuse_done();
         let name_str = name.to_string_lossy().to_string();
         let existing = self.lookup_child(parent, name);
         const O_TRUNC: i32 = 0o1000;
@@ -1222,6 +1278,7 @@ impl Filesystem for PcloudFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        self.drain_fuse_done();
         let name_str = name.to_string_lossy().to_string();
         if self.lookup_child(parent, name).is_some() {
             reply.error(libc::EEXIST);
@@ -1253,10 +1310,14 @@ impl Filesystem for PcloudFs {
     }
 
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.drain_fuse_done();
         let Some(child) = self.lookup_child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
         };
+        // A pending upload must land (or fail) before we delete —
+        // otherwise the remote file would be recreated after the delete.
+        self.wait_upload_for_ino(child);
         match self.kind_of(child) {
             Some(InoKind::File(fid)) => {
                 let result = (|| -> anyhow::Result<()> {
@@ -1297,6 +1358,7 @@ impl Filesystem for PcloudFs {
     }
 
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.drain_fuse_done();
         let Some(child) = self.lookup_child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
@@ -1368,10 +1430,15 @@ impl Filesystem for PcloudFs {
             reply.error(libc::EINVAL);
             return;
         }
+        self.drain_fuse_done();
         let Some(child) = self.lookup_child(parent, name) else {
             reply.error(libc::ENOENT);
             return;
         };
+        // Wait out any in-flight upload so the rename applies to the
+        // promoted remote file (or the still-local object) — never to a
+        // stale pre-upload state.
+        self.wait_upload_for_ino(child);
         let new_name = newname.to_string_lossy().to_string();
         if let Some(existing) = self.lookup_child(newparent, newname) {
             if existing == child {
@@ -1470,6 +1537,7 @@ impl Filesystem for PcloudFs {
     }
 
     fn open(&mut self, _req: &Request, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.drain_fuse_done();
         const O_TRUNC: i32 = 0o1000;
         let write = flags & 0b11 != 0; // O_WRONLY|O_RDWR low bits
         let trunc = flags & O_TRUNC != 0;
@@ -1573,6 +1641,7 @@ impl Filesystem for PcloudFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        self.drain_fuse_done();
         let handles = self.handles.lock().unwrap();
         let Some(h) = handles.get(&fh) else {
             reply.error(libc::EBADF);
@@ -1611,6 +1680,7 @@ impl Filesystem for PcloudFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        self.drain_fuse_done();
         debug!(
             "fuse write: ino={} fh={} offset={} len={}",
             ino,
@@ -1657,12 +1727,16 @@ impl Filesystem for PcloudFs {
 
     fn flush(&mut self, _req: &Request, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
         debug!("fuse flush: ino={} fh={}", _ino, fh);
-        if let Err(e) = self.sync_handle(fh) {
-            warn!("flush upload failed: {e}");
-            reply.error(libc::EIO);
-            return;
+        self.drain_fuse_done();
+        // Queue the upload and return — close() is not a durability point.
+        match self.enqueue_handle_upload(fh, _ino) {
+            Ok(_) => reply.ok(),
+            Err(e) => {
+                warn!("flush upload failed: {e}");
+                self.fail_handle(fh, &e);
+                reply.error(libc::EIO);
+            }
         }
-        reply.ok();
     }
 
     fn fsync(
@@ -1673,10 +1747,50 @@ impl Filesystem for PcloudFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        if let Err(e) = self.sync_handle(fh) {
-            warn!("fsync upload failed: {e}");
-            reply.error(libc::EIO);
-            return;
+        self.drain_fuse_done();
+        {
+            let handles = self.handles.lock().unwrap();
+            if let Some(h) = handles.get(&fh) {
+                if let Some(error) = &h.upload_error {
+                    warn!("fsync upload failed: {error}");
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
+        }
+        // Dirty handle → queue and wait. Clean handle → an earlier flush
+        // may still have an upload in flight for the same staging path;
+        // attach a waiter so fsync stays a real durability point.
+        let rx = match self.enqueue_handle_upload(fh, _ino) {
+            Ok(Some(rx)) => Some(rx),
+            Ok(None) => self
+                .handles
+                .lock()
+                .unwrap()
+                .get(&fh)
+                .and_then(|h| self.engine.fuse_wait_for_path(&h.path)),
+            Err(e) => {
+                warn!("fsync upload failed: {e}");
+                self.fail_handle(fh, &e);
+                reply.error(libc::EIO);
+                return;
+            }
+        };
+        if let Some(rx) = rx {
+            match self.run_remote(rx) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    warn!("fsync upload failed: {e}");
+                    self.fail_handle(fh, &anyhow::anyhow!("{e}"));
+                    reply.error(libc::EIO);
+                    return;
+                }
+                Err(e) => {
+                    warn!("fsync upload failed: {e}");
+                    reply.error(libc::EIO);
+                    return;
+                }
+            }
         }
         reply.ok();
     }
@@ -1691,36 +1805,28 @@ impl Filesystem for PcloudFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.drain_fuse_done();
         let handle = self.handles.lock().unwrap().remove(&fh);
         debug!("fuse release: ino={} fh={} dirty={:?}", _ino, fh, handle.as_ref().map(|h| h.dirty));
         if let Some(h) = handle {
             if h.dirty {
-                // Synchronous upload on last close.
-                if let Err(e) = self.upload_blocking(&h.path, h.remote_fileid) {
+                // Queue the upload — the engine uploads asynchronously.
+                // The staging file stays until the upload finishes (see
+                // fuse_upload_active below); failures surface via
+                // upload_error on sibling handles and the fuse_done drain.
+                if let Err(e) = self.enqueue_upload_path(&h.path, h.remote_fileid, _ino) {
                     warn!("release upload failed: {e}");
+                    self.cleanup_staging(&h.path);
                     reply.error(libc::EIO);
                     return;
                 }
             }
-            // The staging tmp is redundant once the handle is gone — the
-            // upload already happened at flush/fsync or above. Delete it
-            // when no other handle/local obj still uses it (dup opens of
-            // one local file share the staging path). Restrict to tmp/ so
-            // we never remove a live cache file.
-            let tmp_dir = self.cache_root.join("tmp");
-            if h.path.starts_with(&tmp_dir) {
-                let referenced = self
-                    .handles
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|o| o.path == h.path)
-                    || self.local_objs.lock().unwrap().values().any(|o| {
-                        matches!(o, LocalObj::NewFile { cache, .. } if *cache == h.path)
-                    });
-                if !referenced {
-                    let _ = std::fs::remove_file(&h.path);
-                }
+            // The staging tmp is redundant once the handle is gone and no
+            // upload is reading it. While an upload is queued/running the
+            // engine still needs the file — drain_fuse_done cleans up
+            // after completion.
+            if !self.engine.fuse_upload_active(&h.path) {
+                self.cleanup_staging(&h.path);
             }
         }
         reply.ok();
@@ -2021,7 +2127,14 @@ mod tests {
         });
         fs.remember(ino, InoKind::LocalFile);
         fs.local_children.lock().unwrap().entry(parent).or_default().push((ino, "item".into(), false));
-        fs.upload_blocking(&cache, None).unwrap();
+        let engine = fs.engine.clone();
+        let rx = fs.enqueue_upload_path(&cache, None, ino).unwrap();
+        let res = rt.block_on(async {
+            engine.run_fuse_upload(cache.clone()).await;
+            rx.await
+        });
+        assert!(matches!(res, Ok(Ok(100))));
+        fs.drain_fuse_done();
         assert!(matches!(fs.kind_of(ino), Some(InoKind::File(100))));
         assert_eq!(fs.lookup_child(parent, OsStr::new("item")), Some(ino));
         assert!(fs.rename_remote(InoKind::File(100), "result", 99, true).is_err());
@@ -2040,11 +2153,18 @@ mod tests {
         fs.local_objs.lock().unwrap().insert(failed_ino, LocalObj::NewFile {
             cache: failed_cache.clone(), parent_folderid: folder, name: "bad".into(), size: 5, mtime: 100,
         });
+        let bad_path = dir.join("bad");
         fs.handles.lock().unwrap().insert(7, Handle {
-            path: failed_cache, remote_fileid: None, dirty: true, upload_error: None,
+            path: bad_path.clone(), remote_fileid: None, dirty: true, upload_error: None,
         });
-        assert!(fs.sync_handle(7).is_err());
-        assert!(fs.sync_handle(7).is_err());
+        let rx = fs.enqueue_upload_path(&bad_path, None, failed_ino).unwrap();
+        let res = rt.block_on(async {
+            engine.run_fuse_upload(bad_path.clone()).await;
+            rx.await
+        });
+        assert!(matches!(res, Ok(Err(_))));
+        fs.drain_fuse_done();
+        assert!(fs.handles.lock().unwrap().get(&7).unwrap().upload_error.is_some());
         assert!(fs.local_objs.lock().unwrap().contains_key(&failed_ino));
         assert_eq!(server.seen().iter().filter(|r| r.endpoint == "/uploadfile" && r.q("filename") == Some("bad")).count(), 1);
     }

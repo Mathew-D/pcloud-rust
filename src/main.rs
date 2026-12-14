@@ -58,6 +58,10 @@ struct Cli {
     #[arg(long = "cache-size", env = "PCLOUD_CACHE_SIZE_GB")]
     cache_size: Option<u64>,
 
+    /// Max concurrent transfers (downloads + uploads).
+    #[arg(long = "max-inflight", env = "PCLOUD_MAX_INFLIGHT")]
+    max_inflight: Option<usize>,
+
     /// Log file path.
     #[arg(long = "log-path", env = "PCLOUD_LOG_PATH")]
     log_path: Option<std::path::PathBuf>,
@@ -161,6 +165,9 @@ fn build_config(cli: &Cli) -> Config {
     if let Some(c) = cli.cache_size {
         // C client: --cache-size is in GB, stored as bytes in PCLOUD_CACHE_SIZE.
         cfg.cache_size_mb = c.saturating_mul(1024);
+    }
+    if let Some(n) = cli.max_inflight {
+        cfg.max_inflight = n.max(1);
     }
     if let Some(l) = &cli.log_path {
         cfg.log_path = Some(l.clone());
