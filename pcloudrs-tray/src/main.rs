@@ -175,6 +175,13 @@ impl Tray for TrayState {
                 ..Default::default()
             }
             .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: format!("pcloudrs v{}", env!("CARGO_PKG_VERSION")),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
         ]);
         items
     }
