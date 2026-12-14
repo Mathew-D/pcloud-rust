@@ -532,7 +532,8 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
                 let used = v["usedspace"].as_u64().unwrap_or(0);
                 let total = v["totalsize"].as_u64().unwrap_or(0);
                 let free = v["freespace"].as_u64().unwrap_or(0);
-                let text = format_status_text(&word, pending, mounted);
+                let tbytes = v["transferbytes"].as_u64().unwrap_or(0);
+                let text = format_status_text(&word, pending, mounted, tbytes);
                 (word, text, mounted, used, total, free)
             }
             Err(error) => (
@@ -564,9 +565,19 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64)>) {
     }
 }
 
-fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
+fn format_status_text(word: &str, pending: u64, mounted: bool, transfer_bytes: u64) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
-    format!("{} ({}, {} pending)", word, mount_text, pending)
+    if transfer_bytes > 0 {
+        format!(
+            "{} ({}, {} pending, {} queued)",
+            word,
+            mount_text,
+            pending,
+            human_bytes(transfer_bytes)
+        )
+    } else {
+        format!("{} ({}, {} pending)", word, mount_text, pending)
+    }
 }
 
 fn human_bytes(n: u64) -> String {
@@ -688,12 +699,16 @@ mod tests {
     #[test]
     fn tray_status_reports_mount_state_and_icons_distinguish_unhealthy_state() {
         assert_eq!(
-            format_status_text("connected", 3, true),
+            format_status_text("connected", 3, true, 0),
             "connected (mounted, 3 pending)"
         );
         assert_eq!(
-            format_status_text("connected", 0, false),
+            format_status_text("connected", 0, false, 0),
             "connected (not mounted, 0 pending)"
+        );
+        assert_eq!(
+            format_status_text("syncing", 2, true, 1_500_000_000),
+            "syncing (mounted, 2 pending, 1.4 GiB queued)"
         );
 
         let icon = |status_word: &str, mounted| {

@@ -73,6 +73,8 @@ struct DownloadJob {
 struct UploadJob {
     path: PathBuf,
     syncid: i64,
+    /// File size in bytes (for the queued-bytes progress indicator).
+    size: u64,
 }
 
 /// Result delivered to a FUSE fsync waiter: the new remote fileid.
@@ -93,6 +95,8 @@ pub struct FuseUploadSpec {
     pub remote_fileid: Option<u64>,
     /// Rename-if-exists semantics for brand-new files.
     pub no_overwrite: bool,
+    /// Staging file size in bytes (progress indicator).
+    pub size: u64,
 }
 
 /// A queued or in-flight FUSE upload — one job per staging path.
@@ -107,6 +111,9 @@ struct FuseUploadJob {
     /// Set once a worker has begun driving this job — prevents a second
     /// driver from racing the same path.
     started: bool,
+    /// Latest staging size — the value currently counted in
+    /// `transfer_bytes` for this job.
+    bytes: u64,
     /// (enqueue serial, waiter) — resolved once a pass covers the serial.
     waiters: Vec<(u64, tokio::sync::oneshot::Sender<FuseUploadResult>)>,
 }
@@ -142,6 +149,8 @@ pub struct Engine {
     /// Completed FUSE uploads awaiting application by the filesystem.
     fuse_done: std::sync::Mutex<std::collections::VecDeque<FuseUploadDone>>,
     pending: AtomicU64,
+    /// Bytes queued or in flight across all transfer types.
+    transfer_bytes: AtomicU64,
     ignore: IgnoreRules,
     shutdown: tokio::sync::Notify,
     /// Wakes the transfer loop as soon as a job is queued (no poll delay).
@@ -193,6 +202,7 @@ impl Engine {
             fuse_uploads: std::sync::Mutex::new(HashMap::new()),
             fuse_done: std::sync::Mutex::new(std::collections::VecDeque::new()),
             pending: AtomicU64::new(0),
+            transfer_bytes: AtomicU64::new(0),
             ignore,
             shutdown: tokio::sync::Notify::new(),
             transfer_notify: tokio::sync::Notify::new(),
@@ -230,9 +240,19 @@ impl Engine {
                     enqueued: 0,
                     running: false,
                     started: false,
+                    bytes: 0,
                     waiters: Vec::new(),
                 }
             });
+            // Keep the byte counter at the latest known size — the file
+            // may have grown or shrunk since the previous enqueue.
+            let delta = spec.size as i128 - job.bytes as i128;
+            if delta > 0 {
+                self.transfer_bytes.fetch_add(delta as u64, Ordering::Relaxed);
+            } else if delta < 0 {
+                self.transfer_bytes.fetch_sub((-delta) as u64, Ordering::Relaxed);
+            }
+            job.bytes = spec.size;
             job.enqueued += 1;
             job.waiters.push((job.enqueued, tx));
         }
@@ -270,6 +290,15 @@ impl Engine {
         self.fuse_uploads.lock().unwrap().contains_key(path)
     }
 
+    /// Whether a completed upload for `path` is still waiting in the
+    /// done queue — the filesystem must not delete the staging file
+    /// until it has been drained (the drain copies it into the cache).
+    pub fn fuse_done_pending(&self, path: &Path) -> bool {
+        self.fuse_done.lock().unwrap().iter().any(|d| {
+            matches!(d, FuseUploadDone::Ok { path: p, .. } if p == path)
+        })
+    }
+
     /// Fileid of the most recent completed upload for `path` that the
     /// filesystem hasn't drained yet, if any.
     fn fuse_done_fileid(&self, path: &Path) -> Option<u64> {
@@ -301,6 +330,11 @@ impl Engine {
 
     pub fn pending_count(&self) -> u64 {
         self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Bytes currently queued or in flight across all transfer types.
+    pub fn transfer_bytes(&self) -> u64 {
+        self.transfer_bytes.load(Ordering::Relaxed)
     }
 
     async fn recount_pending(&self) {
@@ -427,6 +461,7 @@ impl Engine {
             let e = self.clone();
             tokio::spawn(async move { e.quota_loop().await })
         };
+        tokio::spawn(async move { Self::tmp_sweep_loop().await });
 
         tokio::select! {
             _ = self.shutdown.notified() => {
@@ -455,6 +490,39 @@ impl Engine {
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+        }
+    }
+
+    /// Periodically remove FUSE staging files older than 24h. Orphans
+    /// arise when an upload completes but no further filesystem op
+    /// drains the done queue; in-flight uploads are always fresh, so
+    /// age alone is a safe guard.
+    async fn tmp_sweep_loop() {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
+            let Some(dir) = crate::paths::cache_dir().map(|d| d.join("fs").join("tmp")) else {
+                continue;
+            };
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let cutoff = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(24 * 3600));
+            let Some(cutoff) = cutoff else { continue };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|mt| mt < cutoff)
+                    .unwrap_or(false);
+                if old {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
 
@@ -703,6 +771,9 @@ impl Engine {
                 continue;
             }
             let mut map = self.pending_downloads.write().await;
+            if !map.contains_key(&fid) {
+                self.transfer_bytes.fetch_add(size, Ordering::Relaxed);
+            }
             map.entry(fid).or_insert(DownloadJob {
                 fileid: fid,
                 path: dest,
@@ -1337,9 +1408,13 @@ impl Engine {
             };
             if needs_upload {
                 let mut ups = self.pending_uploads.write().await;
+                if !ups.contains_key(&f.path) {
+                    self.transfer_bytes.fetch_add(f.size, Ordering::Relaxed);
+                }
                 ups.entry(f.path.clone()).or_insert(UploadJob {
                     path: f.path.clone(),
                     syncid: sf.id,
+                    size: f.size,
                 });
                 self.transfer_notify.notify_one();
             }
@@ -1599,7 +1674,9 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        this.do_download(&job).await;
+                        if this.do_download(&job).await {
+                            this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
+                        }
                         this.recount_pending().await;
                     });
                     continue;
@@ -1637,7 +1714,9 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        this.do_upload(&job).await;
+                        if this.do_upload(&job).await {
+                            this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
+                        }
                         this.recount_pending().await;
                     });
                     continue;
@@ -1677,7 +1756,9 @@ impl Engine {
         }
     }
 
-    async fn do_download(&self, job: &DownloadJob) {
+    /// Returns false when the job was requeued (still pending), true when
+    /// it reached a terminal state and its bytes should be released.
+    async fn do_download(&self, job: &DownloadJob) -> bool {
         let client = {
             let g = self.client.read().await;
             match g.clone() {
@@ -1689,7 +1770,7 @@ impl Engine {
                         .await
                         .insert(job.fileid, job.clone());
                     self.transfer_notify.notify_one();
-                    return;
+                    return false;
                 }
             }
         };
@@ -1701,7 +1782,7 @@ impl Engine {
             Ok(f) => f,
             Err(e) => {
                 warn!("download {}: create failed: {}", job.path.display(), e);
-                return;
+                return true;
             }
         };
         let writer = tokio::io::BufWriter::new(file);
@@ -1716,7 +1797,7 @@ impl Engine {
                     );
                     let _ = tokio::fs::remove_file(&tmp).await;
                     let _ = tokio::fs::remove_file(&job.path).await;
-                    return;
+                    return true;
                 }
                 let _ = tokio::fs::rename(&tmp, &job.path).await;
                 // Set the remote mtime so the local scanner doesn't see a
@@ -1733,7 +1814,7 @@ impl Engine {
                             job.path.display(),
                             error
                         );
-                        return;
+                        return true;
                     }
                 };
                 // Record localfile row.
@@ -1766,9 +1847,12 @@ impl Engine {
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
         }
+        true
     }
 
-    async fn do_upload(&self, job: &UploadJob) {
+    /// Returns false when the job was requeued (still pending), true when
+    /// it reached a terminal state and its bytes should be released.
+    async fn do_upload(&self, job: &UploadJob) -> bool {
         let client = {
             let g = self.client.read().await;
             match g.clone() {
@@ -1779,7 +1863,7 @@ impl Engine {
                         .await
                         .insert(job.path.clone(), job.clone());
                     self.transfer_notify.notify_one();
-                    return;
+                    return false;
                 }
             }
         };
@@ -1796,13 +1880,13 @@ impl Engine {
                 "upload {}: cannot resolve remote folder, skipping",
                 job.path.display()
             );
-            return;
+            return true;
         };
         let metadata = match std::fs::metadata(&job.path) {
             Ok(m) => m,
             Err(e) => {
                 warn!("upload {}: stat failed: {}", job.path.display(), e);
-                return;
+                return true;
             }
         };
         use std::os::unix::fs::MetadataExt;
@@ -1826,6 +1910,7 @@ impl Engine {
                 // Requeue once on transient errors? Keep simple: drop, next scan retries.
             }
         }
+        true
     }
 
     /// Record a successful upload in localfile (so scanner skips it).
@@ -1956,7 +2041,9 @@ impl Engine {
                             job.spec.no_overwrite = false;
                             rerun = true;
                         } else {
+                            let bytes = job.bytes;
                             map.remove(&path);
+                            self.transfer_bytes.fetch_sub(bytes, Ordering::Relaxed);
                         }
                     }
                     Err(e) => {
@@ -1970,7 +2057,9 @@ impl Engine {
                                 path: path.clone(),
                                 error: e.clone(),
                             });
+                        let bytes = job.bytes;
                         map.remove(&path);
+                        self.transfer_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     }
                 }
             }

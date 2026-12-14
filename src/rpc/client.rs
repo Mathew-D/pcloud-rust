@@ -177,7 +177,17 @@ fn print_result(cmd: &str, data: &serde_json::Value) {
         "status" => {
             let st = data["status"].as_str().unwrap_or("unknown");
             let pending = data["pending"].as_u64().unwrap_or(0);
-            println!("status: {} ({} pending)", st, pending);
+            let tbytes = data["transferbytes"].as_u64().unwrap_or(0);
+            if tbytes > 0 {
+                println!(
+                    "status: {} ({} pending, {} queued)",
+                    st,
+                    pending,
+                    human_bytes(tbytes)
+                );
+            } else {
+                println!("status: {} ({} pending)", st, pending);
+            }
             if let Some(v) = data["version"].as_str() {
                 println!("version: {}", v);
             }

@@ -617,6 +617,7 @@ impl PcloudFs {
     ) -> anyhow::Result<tokio::sync::oneshot::Receiver<FuseUploadResult>> {
         let (parent_fid, name, no_overwrite) =
             self.resolve_upload_target(path, remote_fileid)?;
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         Ok(self.engine.enqueue_fuse_upload(FuseUploadSpec {
             path: path.to_path_buf(),
             ino,
@@ -624,6 +625,7 @@ impl PcloudFs {
             name,
             remote_fileid,
             no_overwrite,
+            size,
         }))
     }
 
@@ -649,9 +651,14 @@ impl PcloudFs {
 
     /// Remove a staging tmp file once no handle or local object still
     /// references it. Restricted to `tmp/` so cache files are never hit.
+    /// Skipped while a completed upload for the path sits undrained —
+    /// the drain still needs the file to populate the cache.
     fn cleanup_staging(&self, path: &Path) {
         let tmp_dir = self.cache_root.join("tmp");
         if !path.starts_with(&tmp_dir) {
+            return;
+        }
+        if self.engine.fuse_done_pending(path) {
             return;
         }
         let referenced = self
@@ -682,13 +689,22 @@ impl PcloudFs {
                 } => {
                     let remote_cache = self.cache_path_for(fileid);
                     if path != remote_cache {
-                        if let Err(e) = std::fs::copy(&path, &remote_cache) {
-                            warn!(
-                                "fuse upload cache copy {} -> {}: {}",
-                                path.display(),
-                                remote_cache.display(),
-                                e
-                            );
+                        // Staging and cache live on the same filesystem —
+                        // hard-linking publishes the bytes instantly with
+                        // no copy (a 2026-07 multi-hundred-MB copy here
+                        // froze every FUSE op). Open handles keep reading
+                        // the tmp path; cleanup_staging unlinks it once
+                        // unreferenced. Falls back to copy if linking
+                        // fails (e.g. cache on another device).
+                        if std::fs::hard_link(&path, &remote_cache).is_err() {
+                            if let Err(e) = std::fs::copy(&path, &remote_cache) {
+                                warn!(
+                                    "fuse upload cache copy {} -> {}: {}",
+                                    path.display(),
+                                    remote_cache.display(),
+                                    e
+                                );
+                            }
                         }
                     }
                     if let Some(mt) = remote_mtime {

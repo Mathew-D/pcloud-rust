@@ -93,6 +93,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                 "usedspace": used,
                 "totalsize": total,
                 "freespace": free,
+                "transferbytes": state.engine.transfer_bytes(),
             }))
         }
         "mount_path" => match state.mount_point.as_deref() {
