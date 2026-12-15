@@ -31,6 +31,21 @@ const TTL: Duration = Duration::from_secs(30);
 const BLKSIZE: u32 = 4096;
 const ROOT_INO: u64 = 1;
 
+/// Once a staged FUSE file has this many bytes not yet acknowledged by
+/// pCloud, further writes are deferred and paced to the upload rate —
+/// write backpressure that makes file-manager progress reflect the
+/// real upload instead of local-disk speed.
+const FUSE_WRITE_HIGH_WATER: u64 = 64 * 1024 * 1024;
+/// Deferred writes resume once the un-uploaded tail drains below this.
+const FUSE_WRITE_LOW_WATER: u64 = 16 * 1024 * 1024;
+/// Staging files larger than this get an early streaming upload
+/// session so chunks flow while the file is still being written.
+const FUSE_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
+/// Poll interval while a deferred write waits for the upload to drain.
+const FUSE_WRITE_POLL: Duration = Duration::from_millis(250);
+/// Failsafe so a permanently stalled upload can't block writes forever.
+const FUSE_WRITE_WAIT_MAX: Duration = Duration::from_secs(600);
+
 const FILE_BIT: u64 = 1 << 63;
 const FOLDER_BIT: u64 = 1 << 62;
 const LOCAL_FILE_BIT: u64 = 1 << 61;
@@ -739,6 +754,9 @@ impl PcloudFs {
         let Some(path) = self.engine.fuse_upload_path_for_ino(ino) else {
             return;
         };
+        // A streaming upload only commits on finalize — request it so
+        // the waiter below resolves instead of hanging.
+        self.engine.fuse_request_finalize(&path);
         if let Some(rx) = self.engine.fuse_wait_for_path(&path) {
             let _ = self.run_remote(rx);
         }
@@ -1201,6 +1219,125 @@ impl PcloudFs {
         Ok(fh)
     }
 
+    /// pwrite `data` at `offset` into the staging file and refresh the
+    /// local-object size/mtime. Shared by the inline and deferred write
+    /// paths — each call uses its own fd, so concurrent writes at
+    /// distinct offsets can't corrupt each other.
+    fn write_staged(
+        &self,
+        ino: u64,
+        path: &Path,
+        is_local_file: bool,
+        offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(data)?;
+        if is_local_file {
+            let new_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if let Some(LocalObj::NewFile { size, mtime, .. }) =
+                self.local_objs.lock().unwrap().get_mut(&ino)
+            {
+                *size = new_size;
+                *mtime = now_unix();
+            }
+        }
+        Ok(())
+    }
+
+    /// Deferred write used when a file's un-uploaded tail exceeds the
+    /// high-water mark: wait for the streaming upload to drain, then
+    /// perform the write on this helper thread so the FUSE dispatch
+    /// loop stays responsive. The kernel's inflight-request window
+    /// bounds how many of these can pile up.
+    #[allow(clippy::too_many_arguments)]
+    fn deferred_write(
+        &self,
+        ino: u64,
+        fh: u64,
+        path: PathBuf,
+        is_local_file: bool,
+        offset: i64,
+        data: Vec<u8>,
+        reply: ReplyWrite,
+    ) {
+        let deadline = std::time::Instant::now() + FUSE_WRITE_WAIT_MAX;
+        loop {
+            {
+                let handles = self.handles.lock().unwrap();
+                match handles.get(&fh) {
+                    None => {
+                        reply.error(libc::EBADF);
+                        return;
+                    }
+                    Some(h) if h.upload_error.is_some() => {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            let pending = std::fs::metadata(&path)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .saturating_sub(self.engine.fuse_uploaded_for(&path));
+            if pending <= FUSE_WRITE_LOW_WATER
+                || !self.engine.fuse_upload_active(&path)
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(FUSE_WRITE_POLL);
+        }
+        match self.write_staged(ino, &path, is_local_file, offset as u64, &data) {
+            Ok(()) => {
+                // A flush that ran while we waited may have consumed the
+                // dirty flag — re-mark so release/flush enqueue this
+                // tail for upload.
+                if let Some(h) = self.handles.lock().unwrap().get_mut(&fh) {
+                    h.dirty = true;
+                }
+                self.maybe_stream_upload(ino, fh, &path);
+                reply.written(data.len() as u32);
+            }
+            Err(e) => {
+                warn!("write {}: {}", path.display(), e);
+                reply.error(libc::EIO);
+            }
+        }
+    }
+
+    /// Once a staging file grows past the stream threshold, ensure the
+    /// engine has a streaming upload job for it — chunks then flow to
+    /// pCloud while the file is still being written. No-op for small
+    /// files and when a job already exists.
+    fn maybe_stream_upload(&self, ino: u64, fh: u64, path: &Path) {
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if size < FUSE_STREAM_THRESHOLD || self.engine.fuse_upload_active(path) {
+            return;
+        }
+        let remote_fileid = self
+            .handles
+            .lock()
+            .unwrap()
+            .get(&fh)
+            .and_then(|h| h.remote_fileid);
+        let Ok((parent_fid, name, no_overwrite)) =
+            self.resolve_upload_target(path, remote_fileid)
+        else {
+            return;
+        };
+        self.engine.ensure_fuse_stream(FuseUploadSpec {
+            path: path.to_path_buf(),
+            ino,
+            parent_fid,
+            name,
+            remote_fileid,
+            no_overwrite,
+            size,
+        });
+    }
 }
 
 /// Truncate/extend a file at `path` to `len` bytes.
@@ -1758,28 +1895,31 @@ impl Filesystem for PcloudFs {
             h.dirty = true;
             (h.path.clone(), h.remote_fileid.is_none())
         };
-        let mut f = match std::fs::OpenOptions::new().write(true).open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("write open {}: {}", path.display(), e);
-                reply.error(libc::EIO);
-                return;
-            }
-        };
-        if f.seek(SeekFrom::Start(offset as u64)).is_err() || f.write_all(data).is_err() {
-            reply.error(libc::EIO);
+        // Backpressure: once this file has more than HIGH_WATER bytes
+        // staged but not yet uploaded, pace writes to the upload rate
+        // so the file manager's progress reflects the real upload.
+        let staged = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let pending = staged.saturating_sub(self.engine.fuse_uploaded_for(&path));
+        if pending > FUSE_WRITE_HIGH_WATER {
+            let fs = self.clone();
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                fs.deferred_write(ino, fh, path, is_local_file, offset, data, reply);
+            });
             return;
         }
-        if is_local_file {
-            let new_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if let Some(LocalObj::NewFile { size, mtime, .. }) =
-                self.local_objs.lock().unwrap().get_mut(&ino)
-            {
-                *size = new_size;
-                *mtime = now_unix();
+        match self.write_staged(ino, &path, is_local_file, offset as u64, data) {
+            Ok(()) => {
+                if staged.saturating_add(data.len() as u64) > FUSE_STREAM_THRESHOLD {
+                    self.maybe_stream_upload(ino, fh, &path);
+                }
+                reply.written(data.len() as u32);
+            }
+            Err(e) => {
+                warn!("write {}: {}", path.display(), e);
+                reply.error(libc::EIO);
             }
         }
-        reply.written(data.len() as u32);
     }
 
     fn flush(&mut self, _req: &Request, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
@@ -1820,12 +1960,21 @@ impl Filesystem for PcloudFs {
         // attach a waiter so fsync stays a real durability point.
         let rx = match self.enqueue_handle_upload(fh, _ino) {
             Ok(Some(rx)) => Some(rx),
-            Ok(None) => self
-                .handles
-                .lock()
-                .unwrap()
-                .get(&fh)
-                .and_then(|h| self.engine.fuse_wait_for_path(&h.path)),
+            Ok(None) => {
+                // Clean handle — an earlier flush may still have an
+                // upload in flight (possibly still streaming). Finalize
+                // it so the session commits, then attach a waiter.
+                let path = self
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .get(&fh)
+                    .map(|h| h.path.clone());
+                path.and_then(|p| {
+                    self.engine.fuse_request_finalize(&p);
+                    self.engine.fuse_wait_for_path(&p)
+                })
+            }
             Err(e) => {
                 warn!("fsync upload failed: {e}");
                 self.fail_handle(fh, &e);

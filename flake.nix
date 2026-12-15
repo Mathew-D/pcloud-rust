@@ -41,7 +41,7 @@
           # (StatusNotifierItem launcher — the intended entry point).
           pcloudrs = pkgs.rustPlatform.buildRustPackage {
             pname = "pcloudrs";
-            version = "0.3.0";
+            version = "0.4.0";
             inherit src;
 
             cargoLock.lockFile = ./Cargo.lock;

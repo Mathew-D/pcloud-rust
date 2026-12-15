@@ -121,6 +121,13 @@ struct FuseUploadJob {
     done: Arc<AtomicU64>,
     /// (enqueue serial, waiter) — resolved once a pass covers the serial.
     waiters: Vec<(u64, tokio::sync::oneshot::Sender<FuseUploadResult>)>,
+    /// Set by flush/fsync/release enqueues — the driver commits the
+    /// upload session with upload_save once caught up. Streaming
+    /// enqueues (mid-write) leave this clear so chunks flow without
+    /// committing a remote file.
+    finalize: bool,
+    /// Open pCloud upload session, once create_upload has run.
+    session: Option<u64>,
 }
 
 /// Post-upload bookkeeping handed back to the filesystem. The FUSE side
@@ -258,14 +265,63 @@ impl Engine {
                     bytes: 0,
                     done: Arc::new(AtomicU64::new(0)),
                     waiters: Vec::new(),
+                    finalize: false,
+                    session: None,
                 }
             });
             job.bytes = spec.size;
             job.enqueued += 1;
+            job.finalize = true;
             job.waiters.push((job.enqueued, tx));
         }
         self.transfer_notify.notify_one();
         rx
+    }
+
+    /// Ensure a streaming (non-finalizing) upload job exists for
+    /// `spec`'s path. Unlike `enqueue_fuse_upload` this adds no waiter
+    /// and does not request `upload_save` — the driver keeps the
+    /// session open, appending chunks as the staging file grows,
+    /// until a real enqueue finalizes it.
+    pub fn ensure_fuse_stream(&self, spec: FuseUploadSpec) {
+        {
+            let mut map = self.fuse_uploads.lock().unwrap();
+            let job = map.entry(spec.path.clone()).or_insert_with(|| {
+                FuseUploadJob {
+                    spec: spec.clone(),
+                    enqueued: 0,
+                    running: false,
+                    started: false,
+                    bytes: 0,
+                    done: Arc::new(AtomicU64::new(0)),
+                    waiters: Vec::new(),
+                    finalize: false,
+                    session: None,
+                }
+            });
+            job.bytes = job.bytes.max(spec.size);
+        }
+        self.transfer_notify.notify_one();
+    }
+
+    /// Bytes of `path`'s upload already acknowledged by pCloud — the
+    /// FUSE write path uses this for backpressure.
+    pub fn fuse_uploaded_for(&self, path: &Path) -> u64 {
+        self.fuse_uploads
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|j| j.done.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Mark an existing streaming upload as ready to commit — the
+    /// driver saves the session and resolves waiters on its next pass.
+    /// No-op when no job exists for `path`.
+    pub fn fuse_request_finalize(&self, path: &Path) {
+        if let Some(j) = self.fuse_uploads.lock().unwrap().get_mut(path) {
+            j.finalize = true;
+        }
     }
 
     /// Attach a waiter to the in-flight/queued upload for `path`, if one
@@ -304,6 +360,25 @@ impl Engine {
             for (_, tx) in job.waiters {
                 let _ = tx.send(Err("upload aborted".to_string()));
             }
+        }
+    }
+
+    /// Terminal failure for a fuse upload job: resolve waiters with the
+    /// error, report it to the filesystem via fuse_done, and remove the
+    /// job so its staging path is no longer "active".
+    fn fail_fuse_upload(&self, path: &Path, error: String) {
+        let job = self.fuse_uploads.lock().unwrap().remove(path);
+        if let Some(job) = job {
+            for (_, tx) in job.waiters {
+                let _ = tx.send(Err(error.clone()));
+            }
+            self.fuse_done
+                .lock()
+                .unwrap()
+                .push_back(FuseUploadDone::Err {
+                    path: path.to_path_buf(),
+                    error,
+                });
         }
     }
 
@@ -2065,9 +2140,11 @@ impl Engine {
         let _ = root;
     }
 
-    /// Drive one FUSE upload job to completion, rerunning when writes
-    /// arrive mid-upload. Waiters are resolved per pass; the job leaves
-    /// the map once every enqueue is covered (or on failure).
+    /// Drive one FUSE upload job. While `finalize` is clear the driver
+    /// streams chunks into an open pCloud session as the staging file
+    /// grows; once set (flush/fsync/release enqueues) it commits the
+    /// session with upload_save once caught up, then reruns as an
+    /// overwrite if enqueues arrived mid-commit.
     pub(crate) async fn run_fuse_upload(self: &Arc<Self>, path: PathBuf) {
         {
             let mut map = self.fuse_uploads.lock().unwrap();
@@ -2082,136 +2159,233 @@ impl Engine {
                 None => return,
             }
         }
+        /// Chunk size for streaming upload_write calls.
+        const CHUNK: usize = 4 * 1024 * 1024;
         loop {
-            let (mut spec, target, done) = {
+            let (mut spec, covered, finalize, mut session, done) = {
                 let map = self.fuse_uploads.lock().unwrap();
                 match map.get(&path) {
-                    Some(j) => (j.spec.clone(), j.enqueued, j.done.clone()),
+                    Some(j) => (
+                        j.spec.clone(),
+                        j.enqueued,
+                        j.finalize,
+                        j.session,
+                        j.done.clone(),
+                    ),
                     None => return,
                 }
             };
-            // Each pass re-uploads the whole staging file — restart progress.
-            done.store(0, Ordering::Relaxed);
-            // A previous upload for this path may have completed after the
-            // FUSE side resolved the target but before this pass started —
-            // its fileid sits undrained in fuse_done. Uploading with
-            // no_overwrite now would create a "name (1)" duplicate, so
-            // retarget as an overwrite of that file instead.
+            // A completed earlier upload for this path may sit undrained
+            // in fuse_done — retarget as an overwrite of that file so we
+            // don't create a "name (1)" duplicate.
             if spec.remote_fileid.is_none() {
                 if let Some(fid) = self.fuse_done_fileid(&path) {
                     spec.remote_fileid = Some(fid);
                     spec.no_overwrite = false;
+                    if let Some(j) = self.fuse_uploads.lock().unwrap().get_mut(&path) {
+                        j.spec.remote_fileid = Some(fid);
+                        j.spec.no_overwrite = false;
+                    }
                 }
             }
-            // catch_unwind: a panic must take the Err path below so the
-            // job is removed, waiters resolved, and bytes released —
-            // otherwise the entry would sit in the map forever.
-            let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                self.do_fuse_upload(&spec, Some(done.clone())),
+            let client = match self.client.read().await.clone() {
+                Some(c) => c,
+                None => {
+                    self.fail_fuse_upload(&path, "not authenticated".to_string());
+                    return;
+                }
+            };
+            // Live size — the staging file may still be growing.
+            let fmeta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.fail_fuse_upload(&path, format!("stat {}: {e}", path.display()));
+                    return;
+                }
+            };
+            let size = fmeta.len();
+            {
+                let mut map = self.fuse_uploads.lock().unwrap();
+                let Some(j) = map.get_mut(&path) else {
+                    return;
+                };
+                j.bytes = size;
+                // Truncated below bytes already sent — the open session
+                // holds a stale tail; restart it from zero.
+                if size < done.load(Ordering::Relaxed) {
+                    j.session = None;
+                    done.store(0, Ordering::Relaxed);
+                    session = None;
+                }
+            }
+            // Ensure an upload session exists.
+            let uploadid = match session {
+                Some(id) => id,
+                None => match client.create_upload().await {
+                    Ok(id) => {
+                        let mut map = self.fuse_uploads.lock().unwrap();
+                        let Some(j) = map.get_mut(&path) else {
+                            return;
+                        };
+                        j.session = Some(id);
+                        id
+                    }
+                    Err(e) => {
+                        self.fail_fuse_upload(
+                            &path,
+                            format!("upload {}: {e}", path.display()),
+                        );
+                        return;
+                    }
+                },
+            };
+            // Stream chunks for [done, size). Positional reads keep this
+            // safe while writes continue appending.
+            let mut off = done.load(Ordering::Relaxed);
+            if off < size {
+                use std::os::unix::fs::FileExt;
+                let file = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.fail_fuse_upload(
+                            &path,
+                            format!("open {}: {e}", path.display()),
+                        );
+                        return;
+                    }
+                };
+                let mut buf = vec![0u8; CHUNK];
+                while off < size {
+                    let want = std::cmp::min(CHUNK as u64, size - off) as usize;
+                    let n = match file.read_at(&mut buf[..want], off) {
+                        Ok(0) => break, // truncated mid-read
+                        Ok(n) => n,
+                        Err(e) => {
+                            self.fail_fuse_upload(
+                                &path,
+                                format!("read {}: {e}", path.display()),
+                            );
+                            return;
+                        }
+                    };
+                    if let Err(e) = client.upload_write_chunk(uploadid, off, &buf[..n]).await {
+                        self.fail_fuse_upload(
+                            &path,
+                            format!("upload {}: {e}", path.display()),
+                        );
+                        return;
+                    }
+                    off += n as u64;
+                    done.store(off, Ordering::Relaxed);
+                }
+            }
+            // Re-stat: growth means another pass of chunks; a shrink
+            // means truncation (handled at the top of the loop).
+            let size2 = match std::fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    self.fail_fuse_upload(&path, format!("stat {}: {e}", path.display()));
+                    return;
+                }
+            };
+            if size2 != off {
+                continue;
+            }
+            if !finalize {
+                // Caught up but the file is still open for writing —
+                // poll for growth or a finalize request.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+            // Commit the session.
+            use std::os::unix::fs::MetadataExt;
+            let mtime = Some(fmeta.mtime());
+            let saved = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                client.upload_save(
+                    uploadid,
+                    spec.parent_fid,
+                    &spec.name,
+                    mtime,
+                    mtime,
+                    spec.no_overwrite,
+                ),
             ))
             .await
-            .unwrap_or_else(|_| Err("upload panicked".to_string()));
-            let mut rerun = false;
+            .unwrap_or_else(|_| {
+                Err(crate::api::ApiError::Api {
+                    code: -1,
+                    message: "upload_save panicked".into(),
+                })
+            });
+            let md = match saved {
+                Ok(md) => md,
+                Err(e) => {
+                    self.fail_fuse_upload(&path, format!("upload {}: {e}", path.display()));
+                    return;
+                }
+            };
+            let fid = match md.file_id() {
+                Some(f) => f,
+                None => {
+                    self.fail_fuse_upload(&path, "upload response missing file id".into());
+                    return;
+                }
+            };
+            if md.name.as_deref() != Some(spec.name.as_str()) {
+                self.fail_fuse_upload(
+                    &path,
+                    format!(
+                        "upload name conflict; uploaded copy retained as {:?}",
+                        md.name
+                    ),
+                );
+                return;
+            }
+            if let Err(e) = remote::upsert_metadata(&self.db, &md) {
+                warn!("upsert_metadata failed: {e}");
+            }
+            info!("fuse uploaded {} -> fileid {}", path.display(), fid);
             {
                 let mut map = self.fuse_uploads.lock().unwrap();
                 let Some(job) = map.get_mut(&path) else {
                     return;
                 };
-                match &result {
-                    Ok((fid, remote_mtime)) => {
-                        // Resolve waiters this pass covers.
-                        let mut i = 0;
-                        while i < job.waiters.len() {
-                            if job.waiters[i].0 <= target {
-                                let (_, tx) = job.waiters.remove(i);
-                                let _ = tx.send(Ok(*fid));
-                            } else {
-                                i += 1;
-                            }
-                        }
-                        self.fuse_done
-                            .lock()
-                            .unwrap()
-                            .push_back(FuseUploadDone::Ok {
-                                path: path.clone(),
-                                old_fileid: spec.remote_fileid,
-                                fileid: *fid,
-                                remote_mtime: *remote_mtime,
-                            });
-                        if job.enqueued > target {
-                            // Writes landed mid-upload — the pass may have
-                            // missed them. Upload again as an overwrite of
-                            // the file we just created.
-                            job.spec.remote_fileid = Some(*fid);
-                            job.spec.no_overwrite = false;
-                            rerun = true;
-                        } else {
-                            map.remove(&path);
-                        }
-                    }
-                    Err(e) => {
-                        for (_, tx) in job.waiters.drain(..) {
-                            let _ = tx.send(Err(e.clone()));
-                        }
-                        self.fuse_done
-                            .lock()
-                            .unwrap()
-                            .push_back(FuseUploadDone::Err {
-                                path: path.clone(),
-                                error: e.clone(),
-                            });
-                        map.remove(&path);
+                // Resolve waiters covered by this commit — enqueues
+                // that arrived mid-pass keep their waiters for the
+                // rerun below.
+                let mut i = 0;
+                while i < job.waiters.len() {
+                    if job.waiters[i].0 <= covered {
+                        let (_, tx) = job.waiters.remove(i);
+                        let _ = tx.send(Ok(fid));
+                    } else {
+                        i += 1;
                     }
                 }
-            }
-            if !rerun {
-                break;
+                self.fuse_done
+                    .lock()
+                    .unwrap()
+                    .push_back(FuseUploadDone::Ok {
+                        path: path.clone(),
+                        old_fileid: spec.remote_fileid,
+                        fileid: fid,
+                        remote_mtime: md.modified.filter(|m| *m > 0).or(mtime),
+                    });
+                if job.enqueued > covered {
+                    // Enqueues landed during the commit — their writes
+                    // may postdate the saved bytes. Re-upload everything
+                    // as an overwrite of the file we just created.
+                    job.spec.remote_fileid = Some(fid);
+                    job.spec.no_overwrite = false;
+                    job.session = None;
+                    done.store(0, Ordering::Relaxed);
+                    // finalize stays set — the next pass commits again.
+                } else {
+                    map.remove(&path);
+                    return;
+                }
             }
         }
-    }
-
-    /// One upload pass for a FUSE staging file. Returns the new remote
-    /// fileid and its remote mtime.
-    async fn do_fuse_upload(
-        &self,
-        spec: &FuseUploadSpec,
-        progress: Option<Arc<AtomicU64>>,
-    ) -> Result<(u64, Option<i64>), String> {
-        let client = self
-            .client
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| "not authenticated".to_string())?;
-        let fmeta = std::fs::metadata(&spec.path)
-            .map_err(|e| format!("stat {}: {e}", spec.path.display()))?;
-        use std::os::unix::fs::MetadataExt;
-        let mtime = Some(fmeta.mtime());
-        let md = client
-            .upload_file_session(
-                spec.parent_fid,
-                &spec.name,
-                &spec.path,
-                mtime,
-                mtime,
-                spec.no_overwrite,
-                progress,
-            )
-            .await
-            .map_err(|e| format!("upload {}: {e}", spec.path.display()))?;
-        let fid = md
-            .file_id()
-            .ok_or_else(|| "upload response missing file id".to_string())?;
-        if md.name.as_deref() != Some(spec.name.as_str()) {
-            return Err(format!(
-                "upload name conflict; uploaded copy retained as {:?}",
-                md.name
-            ));
-        }
-        remote::upsert_metadata(&self.db, &md)
-            .map_err(|e| format!("upsert_metadata: {e}"))?;
-        info!("fuse uploaded {} -> fileid {}", spec.path.display(), fid);
-        Ok((fid, md.modified.filter(|m| *m > 0).or(mtime)))
     }
 
     /// Remote folderid that a local path inside sync `syncid` maps to.

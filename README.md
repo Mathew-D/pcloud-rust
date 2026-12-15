@@ -131,24 +131,31 @@ Consequences:
   background. Queued/in-flight bytes and per-file progress are visible
   via `pcloudrs status`, the `transfers` RPC, and the tray's live
   progress dialog.
-- A file manager that `fsync()`s before reporting "done" (e.g. Nautilus)
-  will show the copy as running for the whole upload — the dialog
-  duration *is* the upload time, but it cannot show a percentage:
-  `fsync()` carries no progress channel and there is no POSIX/FUSE way
-  to report background-upload progress to the writing application.
+- For files over ~64 MiB of un-uploaded data, `write()` is paced to
+  the upload rate, so a file manager's copy progress bar tracks the
+  real upload. `fsync()` still blocks until the un-uploaded tail is
+  committed — for well-behaved copiers that tail is small.
 - Writes landing while an upload for the same path is in flight trigger
   a rerun pass that overwrites the just-created remote file; `unlink`,
   `rename`, and `destroy_inode` wait out in-flight uploads first so
   deleted files can't be resurrected.
 
-Known limitation / possible future work: making `write()` itself pace to
-upload speed ("write-backpressure") would let file managers display real
-upload progress. Uploads already use pCloud's chunked session API
-(`upload_create`/`upload_write`/`upload_save` — the same mechanism as the
-official desktop client), so chunks commit at byte offsets and a dropped
-connection can resume via `upload_info` instead of restarting. What
-remains is wiring early session creation into the FUSE write path plus
-per-path write ordering on helper threads.
+Uploads use pCloud's chunked session API (`upload_create`/
+`upload_write`/`upload_save` — the same mechanism as the official
+desktop client), so chunks commit at byte offsets and a dropped
+connection can resume via `upload_info` instead of restarting.
+
+For large files the upload starts *while the file is still being
+written*: once a staging file exceeds 8 MiB a streaming session opens
+and chunks flow continuously. Once more than 64 MiB is staged but not
+yet uploaded, `write()` calls are deferred to helper threads and paced
+to the upload rate (resuming below 16 MiB), so a file manager's copy
+progress bar tracks the real upload instead of local-disk speed. The
+kernel's inflight-request window bounds deferred writes, and each
+write uses its own fd so deferred writes at distinct offsets can't
+corrupt each other. `fsync()`/`flush()`/`release()`/`unlink`/`rename`
+commit the session (`upload_save`) and wait only for the un-uploaded
+tail rather than the whole file.
 
 ## Authentication
 
