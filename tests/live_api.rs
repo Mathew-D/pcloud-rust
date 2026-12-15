@@ -224,10 +224,14 @@ async fn live_upload_info_probe() {
 async fn live_upload_session_throughput() {
     let c = client();
     let name = format!("livetest-tput-{}.bin", std::process::id());
-    // 64 MiB in 4 MiB chunks — times the sequential upload_write path
-    // used by streaming fuse uploads.
+    // 64 MiB through upload_write chunks sized by PCLOUD_CHUNK_MB
+    // (default 4) — times the sequential path used by streaming uploads.
     let total = 64 * 1024 * 1024usize;
-    let chunk = vec![0xABu8; 4 * 1024 * 1024];
+    let mib: usize = std::env::var("PCLOUD_CHUNK_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let chunk = vec![0xABu8; mib * 1024 * 1024];
     let uploadid = c.create_upload().await.expect("upload_create");
     let t0 = std::time::Instant::now();
     let mut off = 0u64;
