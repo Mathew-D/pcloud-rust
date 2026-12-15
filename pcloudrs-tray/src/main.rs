@@ -213,46 +213,97 @@ fn quit() {
     });
 }
 
-/// Show the queued/in-flight transfer list in a zenity dialog.
+/// Show live transfer progress: a zenity --progress bar fed with fresh
+/// RPC values every couple of seconds until the queue drains.
 fn show_pending_transfers() {
     std::thread::spawn(|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let Ok(v) = rt.block_on(pcloudrs::rpc::client::call("transfers", None)) else {
-            return;
+        let poll = |rt: &tokio::runtime::Runtime| {
+            rt.block_on(pcloudrs::rpc::client::call("transfers", None))
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default()
         };
-        let Some(rows) = v.as_array() else {
-            return;
-        };
-        if rows.is_empty() {
+        if poll(&rt).is_empty() {
             let _ = zenity(&["--info", "--text=No transfers queued."]);
             return;
         }
-        // zenity --list drops row data on some versions — use a text table.
-        let mut text = String::from("<b>Queued transfers</b>\n\n");
-        for t in rows {
-            let size = t["size"].as_u64().unwrap_or(0);
-            let done = t["done"].as_u64().unwrap_or(0);
-            let left = size.saturating_sub(done);
-            let dir = t["dir"].as_str().unwrap_or("");
-            let kind = t["kind"].as_str().unwrap_or("");
-            let name = t["name"].as_str().unwrap_or("");
-            text.push_str(&format!(
-                "{:<10} {:<8} {:<6} {}\n",
+        let mut child = match std::process::Command::new("zenity")
+            .args([
+                "--progress",
+                "--auto-close",
+                "--no-cancel",
+                "--title=pcloudrs — transfers",
+                "--text=Starting…",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let Some(mut stdin) = child.stdin.take() else {
+            return;
+        };
+        use std::io::Write;
+        // Session accounting: bytes ever queued vs bytes finished, so the
+        // bar doesn't jump backwards when a job completes and leaves.
+        let mut seen: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        let mut completed = 0u64;
+        let mut total = 0u64;
+        loop {
+            let rows = poll(&rt);
+            let mut in_flight_done = 0u64;
+            let mut left = 0u64;
+            let mut present = std::collections::HashSet::new();
+            for t in &rows {
+                let name = t["name"].as_str().unwrap_or("").to_string();
+                let size = t["size"].as_u64().unwrap_or(0);
+                let done = t["done"].as_u64().unwrap_or(0);
+                present.insert(name.clone());
+                if !seen.contains_key(&name) {
+                    seen.insert(name, size);
+                    total += size;
+                }
+                in_flight_done += done.min(size);
+                left += size.saturating_sub(done);
+            }
+            // Jobs that vanished finished (or failed) — count them done.
+            let vanished: Vec<String> = seen
+                .keys()
+                .filter(|n| !present.contains(*n))
+                .cloned()
+                .collect();
+            for n in vanished {
+                completed += seen.remove(&n).unwrap_or(0);
+            }
+            let pct = if total > 0 {
+                ((completed + in_flight_done) * 100 / total).min(100)
+            } else {
+                0
+            };
+            let label = format!(
+                "{} left — {} transfer{}",
                 human_bytes(left),
-                dir,
-                kind,
-                pango_escape(name)
-            ));
+                rows.len(),
+                if rows.len() == 1 { "" } else { "s" }
+            );
+            // zenity --progress protocol: "PCT" line then "# text" line.
+            if writeln!(stdin, "{}\n# {}", pct, label).is_err() {
+                break; // user closed the dialog
+            }
+            if rows.is_empty() {
+                let _ = writeln!(stdin, "100\n# Done");
+                break; // queue drained — --auto-close finishes at 100%
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
-        let _ = zenity(&[
-            "--info",
-            &format!("--title=pcloudrs — pending transfers"),
-            "--width=560",
-            &format!("--text={text}"),
-        ]);
+        drop(stdin);
+        let _ = child.wait();
     });
 }
 
@@ -635,13 +686,6 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64, u64)>) {
 fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
     format!("{} ({}, {} pending)", word, mount_text, pending)
-}
-
-/// Escape text for use inside zenity --text Pango markup.
-fn pango_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn human_bytes(n: u64) -> String {
