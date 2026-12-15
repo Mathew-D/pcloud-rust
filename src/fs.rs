@@ -472,7 +472,7 @@ impl PcloudFs {
             rt.block_on(async {
                 let f = tokio::fs::File::create(&tmp).await.ok()?;
                 let writer = tokio::io::BufWriter::new(f);
-                client.download_to(fileid, writer).await.ok()?;
+                client.download_to(fileid, writer, None).await.ok()?;
                 tokio::fs::rename(&tmp, &dest2).await.ok()?;
                 Some(())
             })

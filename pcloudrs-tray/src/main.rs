@@ -109,7 +109,7 @@ impl Tray for TrayState {
             items.push(
                 StandardItem {
                     label: format!(
-                        "Queued for transfer: {} — click for details",
+                        "Transfers: {} left — click for details",
                         human_bytes(self.tbytes)
                     ),
                     activate: Box::new(|_| show_pending_transfers()),
@@ -230,25 +230,29 @@ fn show_pending_transfers() {
             let _ = zenity(&["--info", "--text=No transfers queued."]);
             return;
         }
-        let mut args: Vec<String> = vec![
-            "--list".into(),
-            "--title=pcloudrs — pending transfers".into(),
-            "--width=640".into(),
-            "--height=400".into(),
-            "--column=Size".into(),
-            "--column=Direction".into(),
-            "--column=Via".into(),
-            "--column=Name".into(),
-        ];
+        // zenity --list drops row data on some versions — use a text table.
+        let mut text = String::from("<b>Queued transfers</b>\n\n");
         for t in rows {
-            let size = human_bytes(t["size"].as_u64().unwrap_or(0));
+            let size = t["size"].as_u64().unwrap_or(0);
+            let done = t["done"].as_u64().unwrap_or(0);
+            let left = size.saturating_sub(done);
             let dir = t["dir"].as_str().unwrap_or("");
             let kind = t["kind"].as_str().unwrap_or("");
-            let name = t["name"].as_str().unwrap_or("").replace('|', "/");
-            args.push(format!("{size}|{dir}|{kind}|{name}"));
+            let name = t["name"].as_str().unwrap_or("");
+            text.push_str(&format!(
+                "{:<10} {:<8} {:<6} {}\n",
+                human_bytes(left),
+                dir,
+                kind,
+                pango_escape(name)
+            ));
         }
-        let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = zenity(&argrefs);
+        let _ = zenity(&[
+            "--info",
+            &format!("--title=pcloudrs — pending transfers"),
+            "--width=560",
+            &format!("--text={text}"),
+        ]);
     });
 }
 
@@ -631,6 +635,13 @@ fn status_loop(tx: mpsc::Sender<(String, String, bool, u64, u64, u64, u64)>) {
 fn format_status_text(word: &str, pending: u64, mounted: bool) -> String {
     let mount_text = if mounted { "mounted" } else { "not mounted" };
     format!("{} ({}, {} pending)", word, mount_text, pending)
+}
+
+/// Escape text for use inside zenity --text Pango markup.
+fn pango_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn human_bytes(n: u64) -> String {

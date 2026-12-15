@@ -2,6 +2,8 @@
 
 pub mod types;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -365,6 +367,7 @@ impl Client {
         mtime: Option<i64>,
         ctime: Option<i64>,
         no_overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Result<Metadata> {
         use futures_util::StreamExt;
         use tokio::io::AsyncReadExt;
@@ -391,13 +394,19 @@ impl Client {
         let head_stream = futures_util::stream::once(async move {
             Ok::<_, std::io::Error>(head.into_bytes())
         });
-        let file_stream = futures_util::stream::unfold(file, |mut f| async move {
-            let mut buf = vec![0u8; CHUNK];
-            match f.read(&mut buf).await {
-                Ok(0) | Err(_) => None,
-                Ok(n) => {
-                    buf.truncate(n);
-                    Some((Ok::<_, std::io::Error>(buf), f))
+        let file_stream = futures_util::stream::unfold(file, move |mut f| {
+            let progress = progress.clone();
+            async move {
+                let mut buf = vec![0u8; CHUNK];
+                match f.read(&mut buf).await {
+                    Ok(0) | Err(_) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if let Some(p) = &progress {
+                            p.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Some((Ok::<_, std::io::Error>(buf), f))
+                    }
                 }
             }
         });
@@ -778,6 +787,7 @@ impl Client {
         &self,
         fileid: u64,
         mut writer: W,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Result<u64> {
         use tokio::io::AsyncWriteExt;
         let link = self.get_file_link(fileid).await?;
@@ -799,6 +809,9 @@ impl Client {
             let chunk = chunk.map_err(ApiError::Transport)?;
             writer.write_all(&chunk).await.map_err(ApiError::Io)?;
             total += chunk.len() as u64;
+            if let Some(p) = &progress {
+                p.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
         }
         writer.flush().await.map_err(ApiError::Io)?;
         Ok(total)

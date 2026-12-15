@@ -1,6 +1,6 @@
 [package]
 name = "pcloudrs-tray"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight system-tray frontend for pcloudrs (StatusNotifierItem)"
 license = "BSD-3-Clause"

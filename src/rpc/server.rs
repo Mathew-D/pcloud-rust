@@ -93,7 +93,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                 "usedspace": used,
                 "totalsize": total,
                 "freespace": free,
-                "transferbytes": state.engine.transfer_bytes(),
+                "transferbytes": state.engine.transfer_remaining().await,
             }))
         }
         "mount_path" => match state.mount_point.as_deref() {
@@ -113,6 +113,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
                     "kind": t.kind,
                     "name": t.name,
                     "size": t.size,
+                    "done": t.done,
                 }))
                 .collect::<Vec<_>>()))
         }

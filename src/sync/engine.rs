@@ -66,6 +66,8 @@ struct DownloadJob {
     name: String,
     size: u64,
     mtime: i64,
+    /// Bytes actually transferred so far (progress indicator).
+    done: Arc<AtomicU64>,
 }
 
 /// A queued local→remote upload.
@@ -75,6 +77,8 @@ struct UploadJob {
     syncid: i64,
     /// File size in bytes (for the queued-bytes progress indicator).
     size: u64,
+    /// Bytes actually transferred so far (progress indicator).
+    done: Arc<AtomicU64>,
 }
 
 /// Result delivered to a FUSE fsync waiter: the new remote fileid.
@@ -111,9 +115,10 @@ struct FuseUploadJob {
     /// Set once a worker has begun driving this job — prevents a second
     /// driver from racing the same path.
     started: bool,
-    /// Latest staging size — the value currently counted in
-    /// `transfer_bytes` for this job.
+    /// Latest staging size — remaining bytes are computed from this.
     bytes: u64,
+    /// Bytes actually transferred so far this pass (progress indicator).
+    done: Arc<AtomicU64>,
     /// (enqueue serial, waiter) — resolved once a pass covers the serial.
     waiters: Vec<(u64, tokio::sync::oneshot::Sender<FuseUploadResult>)>,
 }
@@ -143,6 +148,8 @@ pub struct PendingTransfer {
     /// Display name — remote name for fuse uploads, file name otherwise.
     pub name: String,
     pub size: u64,
+    /// Bytes already transferred for this job.
+    pub done: u64,
 }
 
 pub struct Engine {
@@ -160,8 +167,6 @@ pub struct Engine {
     /// Completed FUSE uploads awaiting application by the filesystem.
     fuse_done: std::sync::Mutex<std::collections::VecDeque<FuseUploadDone>>,
     pending: AtomicU64,
-    /// Bytes queued or in flight across all transfer types.
-    transfer_bytes: AtomicU64,
     ignore: IgnoreRules,
     shutdown: tokio::sync::Notify,
     /// Wakes the transfer loop as soon as a job is queued (no poll delay).
@@ -213,7 +218,6 @@ impl Engine {
             fuse_uploads: std::sync::Mutex::new(HashMap::new()),
             fuse_done: std::sync::Mutex::new(std::collections::VecDeque::new()),
             pending: AtomicU64::new(0),
-            transfer_bytes: AtomicU64::new(0),
             ignore,
             shutdown: tokio::sync::Notify::new(),
             transfer_notify: tokio::sync::Notify::new(),
@@ -252,17 +256,10 @@ impl Engine {
                     running: false,
                     started: false,
                     bytes: 0,
+                    done: Arc::new(AtomicU64::new(0)),
                     waiters: Vec::new(),
                 }
             });
-            // Keep the byte counter at the latest known size — the file
-            // may have grown or shrunk since the previous enqueue.
-            let delta = spec.size as i128 - job.bytes as i128;
-            if delta > 0 {
-                self.transfer_bytes.fetch_add(delta as u64, Ordering::Relaxed);
-            } else if delta < 0 {
-                self.transfer_bytes.fetch_sub((-delta) as u64, Ordering::Relaxed);
-            }
             job.bytes = spec.size;
             job.enqueued += 1;
             job.waiters.push((job.enqueued, tx));
@@ -307,8 +304,6 @@ impl Engine {
             for (_, tx) in job.waiters {
                 let _ = tx.send(Err("upload aborted".to_string()));
             }
-            self.transfer_bytes
-                .fetch_sub(job.bytes, Ordering::Relaxed);
         }
     }
 
@@ -361,8 +356,20 @@ impl Engine {
     }
 
     /// Bytes currently queued or in flight across all transfer types.
-    pub fn transfer_bytes(&self) -> u64 {
-        self.transfer_bytes.load(Ordering::Relaxed)
+    /// Bytes still to transfer across all queued/in-flight jobs —
+    /// each job's size minus what its stream has already sent.
+    pub async fn transfer_remaining(&self) -> u64 {
+        let mut remaining = 0u64;
+        for j in self.pending_downloads.read().await.values() {
+            remaining += j.size.saturating_sub(j.done.load(Ordering::Relaxed));
+        }
+        for j in self.pending_uploads.read().await.values() {
+            remaining += j.size.saturating_sub(j.done.load(Ordering::Relaxed));
+        }
+        for j in self.fuse_uploads.lock().unwrap().values() {
+            remaining += j.bytes.saturating_sub(j.done.load(Ordering::Relaxed));
+        }
+        remaining
     }
 
     /// Snapshot of every queued/in-flight transfer across downloads,
@@ -375,6 +382,7 @@ impl Engine {
                 kind: "sync",
                 name: j.name.clone(),
                 size: j.size,
+                done: j.done.load(Ordering::Relaxed),
             });
         }
         for (path, j) in self.pending_uploads.read().await.iter() {
@@ -386,6 +394,7 @@ impl Engine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string()),
                 size: j.size,
+                done: j.done.load(Ordering::Relaxed),
             });
         }
         for j in self.fuse_uploads.lock().unwrap().values() {
@@ -394,6 +403,7 @@ impl Engine {
                 kind: "fuse",
                 name: j.spec.name.clone(),
                 size: j.bytes,
+                done: j.done.load(Ordering::Relaxed),
             });
         }
         out
@@ -833,9 +843,6 @@ impl Engine {
                 continue;
             }
             let mut map = self.pending_downloads.write().await;
-            if !map.contains_key(&fid) {
-                self.transfer_bytes.fetch_add(size, Ordering::Relaxed);
-            }
             map.entry(fid).or_insert(DownloadJob {
                 fileid: fid,
                 path: dest,
@@ -844,6 +851,7 @@ impl Engine {
                 name: name.clone(),
                 size,
                 mtime,
+                done: Arc::new(AtomicU64::new(0)),
             });
         }
         self.transfer_notify.notify_one();
@@ -1470,13 +1478,11 @@ impl Engine {
             };
             if needs_upload {
                 let mut ups = self.pending_uploads.write().await;
-                if !ups.contains_key(&f.path) {
-                    self.transfer_bytes.fetch_add(f.size, Ordering::Relaxed);
-                }
                 ups.entry(f.path.clone()).or_insert(UploadJob {
                     path: f.path.clone(),
                     syncid: sf.id,
                     size: f.size,
+                    done: Arc::new(AtomicU64::new(0)),
                 });
                 self.transfer_notify.notify_one();
             }
@@ -1739,13 +1745,10 @@ impl Engine {
                         // catch_unwind: a panic must not leak the job's
                         // bytes — the job is already out of the map, so a
                         // panicked task has reached a terminal state.
-                        let done = futures_util::FutureExt::catch_unwind(
+                        let _done = futures_util::FutureExt::catch_unwind(
                             std::panic::AssertUnwindSafe(this.do_download(&job)),
                         )
                         .await;
-                        if !matches!(done, Ok(false)) {
-                            this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
-                        }
                         this.recount_pending().await;
                     });
                     continue;
@@ -1793,13 +1796,10 @@ impl Engine {
                     self.mark_syncing().await;
                     let this = self.clone();
                     inflight.spawn(async move {
-                        let done = futures_util::FutureExt::catch_unwind(
+                        let _done = futures_util::FutureExt::catch_unwind(
                             std::panic::AssertUnwindSafe(this.do_upload(&job)),
                         )
                         .await;
-                        if !matches!(done, Ok(false)) {
-                            this.transfer_bytes.fetch_sub(job.size, Ordering::Relaxed);
-                        }
                         this.recount_pending().await;
                     });
                     continue;
@@ -1847,7 +1847,8 @@ impl Engine {
             match g.clone() {
                 Some(c) => c,
                 None => {
-                    // Requeue.
+                    // Requeue — the transfer restarts, so reset progress.
+                    job.done.store(0, Ordering::Relaxed);
                     self.pending_downloads
                         .write()
                         .await
@@ -1869,7 +1870,10 @@ impl Engine {
             }
         };
         let writer = tokio::io::BufWriter::new(file);
-        match client.download_to(job.fileid, writer).await {
+        match client
+            .download_to(job.fileid, writer, Some(job.done.clone()))
+            .await
+        {
             Ok(n) => {
                 if job.size != 0 && n != job.size {
                     warn!(
@@ -1941,6 +1945,7 @@ impl Engine {
             match g.clone() {
                 Some(c) => c,
                 None => {
+                    job.done.store(0, Ordering::Relaxed);
                     self.pending_uploads
                         .write()
                         .await
@@ -1977,7 +1982,15 @@ impl Engine {
         let ctime = mtime;
         // Streamed upload — the file isn't buffered fully in memory.
         match client
-            .upload_file_path(folderid, &name, &job.path, mtime, ctime, false)
+            .upload_file_path(
+                folderid,
+                &name,
+                &job.path,
+                mtime,
+                ctime,
+                false,
+                Some(job.done.clone()),
+            )
             .await
         {
             Ok(md) => {
@@ -2070,13 +2083,15 @@ impl Engine {
             }
         }
         loop {
-            let (mut spec, target) = {
+            let (mut spec, target, done) = {
                 let map = self.fuse_uploads.lock().unwrap();
                 match map.get(&path) {
-                    Some(j) => (j.spec.clone(), j.enqueued),
+                    Some(j) => (j.spec.clone(), j.enqueued, j.done.clone()),
                     None => return,
                 }
             };
+            // Each pass re-uploads the whole staging file — restart progress.
+            done.store(0, Ordering::Relaxed);
             // A previous upload for this path may have completed after the
             // FUSE side resolved the target but before this pass started —
             // its fileid sits undrained in fuse_done. Uploading with
@@ -2092,7 +2107,7 @@ impl Engine {
             // job is removed, waiters resolved, and bytes released —
             // otherwise the entry would sit in the map forever.
             let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                self.do_fuse_upload(&spec),
+                self.do_fuse_upload(&spec, Some(done.clone())),
             ))
             .await
             .unwrap_or_else(|_| Err("upload panicked".to_string()));
@@ -2131,9 +2146,7 @@ impl Engine {
                             job.spec.no_overwrite = false;
                             rerun = true;
                         } else {
-                            let bytes = job.bytes;
                             map.remove(&path);
-                            self.transfer_bytes.fetch_sub(bytes, Ordering::Relaxed);
                         }
                     }
                     Err(e) => {
@@ -2147,9 +2160,7 @@ impl Engine {
                                 path: path.clone(),
                                 error: e.clone(),
                             });
-                        let bytes = job.bytes;
                         map.remove(&path);
-                        self.transfer_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     }
                 }
             }
@@ -2164,6 +2175,7 @@ impl Engine {
     async fn do_fuse_upload(
         &self,
         spec: &FuseUploadSpec,
+        progress: Option<Arc<AtomicU64>>,
     ) -> Result<(u64, Option<i64>), String> {
         let client = self
             .client
@@ -2183,6 +2195,7 @@ impl Engine {
                 mtime,
                 mtime,
                 spec.no_overwrite,
+                progress,
             )
             .await
             .map_err(|e| format!("upload {}: {e}", spec.path.display()))?;
