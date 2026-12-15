@@ -73,7 +73,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
     match req.cmd.as_str() {
         "status" => {
             let st = *state.status.read().await;
-            let pending = state.engine.pending_count();
+            let pending = state.engine.pending_count().await;
             let mounted = match state.mount_point.as_deref() {
                 Some(mount_point) => match is_mounted(mount_point) {
                     Ok(mounted) => mounted,
@@ -103,7 +103,7 @@ async fn dispatch(req: &Request, state: &RpcState) -> Reply {
             },
             None => Reply::err("no mount point configured"),
         },
-        "pending" => Reply::ok(serde_json::json!(state.engine.pending_count())),
+        "pending" => Reply::ok(serde_json::json!(state.engine.pending_count().await)),
         "transfers" => {
             let list = state.engine.pending_transfers().await;
             Reply::ok(serde_json::json!(list

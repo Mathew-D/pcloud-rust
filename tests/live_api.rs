@@ -221,6 +221,111 @@ async fn live_upload_info_probe() {
 
 #[tokio::test]
 #[ignore]
+async fn live_upload_session_throughput() {
+    let c = client();
+    let name = format!("livetest-tput-{}.bin", std::process::id());
+    // 64 MiB in 4 MiB chunks — times the sequential upload_write path
+    // used by streaming fuse uploads.
+    let total = 64 * 1024 * 1024usize;
+    let chunk = vec![0xABu8; 4 * 1024 * 1024];
+    let uploadid = c.create_upload().await.expect("upload_create");
+    let t0 = std::time::Instant::now();
+    let mut off = 0u64;
+    while (off as usize) < total {
+        let n = std::cmp::min(chunk.len(), total - off as usize);
+        c.upload_write_chunk(uploadid, off, &chunk[..n])
+            .await
+            .expect("write chunk");
+        off += n as u64;
+        println!("  {:.0}% {:.1} MiB/s", off as f64 / total as f64 * 100.0, off as f64 / t0.elapsed().as_secs_f64() / 1048576.0);
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    println!("session upload: {} MiB in {:.1}s = {:.2} MiB/s", total / 1048576, dt, total as f64 / dt / 1048576.0);
+    c.upload_save(uploadid, 0, &name, None, None, false)
+        .await
+        .expect("save");
+    // cleanup via stat+delete
+    if let Ok(items) = c.list_folder(Some(0), false).await {
+        for m in items {
+            if m.name.as_deref() == Some(name.as_str()) {
+                if let Some(fid) = m.file_id() {
+                    let _ = c.delete_file(fid).await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_upload_session_concurrent() {
+    let c = client();
+    let name = format!("livetest-conc-{}.bin", std::process::id());
+    // 32 MiB as 8x4MiB chunks fired concurrently at distinct offsets —
+    // probes whether the session API accepts out-of-order/pipelined
+    // writes (which would let the driver overlap chunk uploads).
+    let chunk = vec![0xCDu8; 4 * 1024 * 1024];
+    let uploadid = c.create_upload().await.expect("upload_create");
+    let t0 = std::time::Instant::now();
+    // Each future borrows c and chunk immutably — join_all polls them
+    // concurrently on the same client.
+    let writes: Vec<_> = (0..8u64)
+        .map(|i| {
+            let off = i * chunk.len() as u64;
+            c.upload_write_chunk(uploadid, off, &chunk)
+        })
+        .collect();
+    let results = futures_util::future::join_all(writes).await;
+    for (i, r) in results.iter().enumerate() {
+        println!("chunk {} -> {:?}", i, r.as_ref().map(|_| "ok").map_err(|e| e.to_string()));
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    println!("8x4MiB concurrent: {:.1}s = {:.2} MiB/s", dt, 32.0 * 1048576.0 / dt / 1048576.0);
+    match c.upload_save(uploadid, 0, &name, None, None, false).await {
+        Ok(md) => {
+            println!("saved fileid {:?} size {:?}", md.file_id(), md.size);
+            if let Some(fid) = md.file_id() {
+                let _ = c.delete_file(fid).await;
+            }
+        }
+        Err(e) => println!("save failed: {e}"),
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_uploadfile_throughput() {
+    let c = client();
+    let name = format!("livetest-tput1-{}.bin", std::process::id());
+    // 64 MiB temp file through the one-shot uploadfile endpoint.
+    let tmp = std::env::temp_dir().join(format!("livetest-{}.bin", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).unwrap();
+        let chunk = vec![0xEFu8; 4 * 1024 * 1024];
+        for _ in 0..16 {
+            f.write_all(&chunk).unwrap();
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let md = c
+        .upload_file_path(0, &name, &tmp, None, None, false, None)
+        .await
+        .expect("uploadfile");
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "uploadfile: 64 MiB in {:.1}s = {:.2} MiB/s",
+        dt,
+        64.0 / dt
+    );
+    if let Some(fid) = md.file_id() {
+        let _ = c.delete_file(fid).await;
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn live_diff_smoke() {
     let res = client().diff(u64::MAX, 5, false).await.unwrap();
     println!("diff: diffid={} entries={}", res.diffid, res.entries.len());

@@ -173,7 +173,6 @@ pub struct Engine {
     fuse_uploads: std::sync::Mutex<HashMap<PathBuf, FuseUploadJob>>,
     /// Completed FUSE uploads awaiting application by the filesystem.
     fuse_done: std::sync::Mutex<std::collections::VecDeque<FuseUploadDone>>,
-    pending: AtomicU64,
     ignore: IgnoreRules,
     shutdown: tokio::sync::Notify,
     /// Wakes the transfer loop as soon as a job is queued (no poll delay).
@@ -224,7 +223,6 @@ impl Engine {
             pending_uploads: RwLock::new(HashMap::new()),
             fuse_uploads: std::sync::Mutex::new(HashMap::new()),
             fuse_done: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            pending: AtomicU64::new(0),
             ignore,
             shutdown: tokio::sync::Notify::new(),
             transfer_notify: tokio::sync::Notify::new(),
@@ -426,8 +424,14 @@ impl Engine {
         self.status.clone()
     }
 
-    pub fn pending_count(&self) -> u64 {
-        self.pending.load(Ordering::Relaxed)
+    /// Live count of queued/in-flight transfers across all job maps.
+    /// Computed on demand — a cached counter goes stale for long-lived
+    /// streaming uploads that never trigger a recount.
+    pub async fn pending_count(&self) -> u64 {
+        let dl = self.pending_downloads.read().await.len();
+        let ul = self.pending_uploads.read().await.len();
+        let fuse = self.fuse_uploads.lock().unwrap().len();
+        (dl + ul + fuse) as u64
     }
 
     /// Bytes currently queued or in flight across all transfer types.
@@ -482,13 +486,6 @@ impl Engine {
             });
         }
         out
-    }
-
-    async fn recount_pending(&self) {
-        let dl = self.pending_downloads.read().await.len();
-        let ul = self.pending_uploads.read().await.len();
-        let fuse = self.fuse_uploads.lock().unwrap().len();
-        self.pending.store((dl + ul + fuse) as u64, Ordering::Relaxed);
     }
 
     pub async fn pause(&self) {
@@ -930,7 +927,6 @@ impl Engine {
             });
         }
         self.transfer_notify.notify_one();
-        self.recount_pending().await;
     }
 
     /// Remote delete: propagate to local copies for download/sync types.
@@ -1578,7 +1574,6 @@ impl Engine {
         }
         // Deleted local files/dirs → propagate deletes for upload/sync types.
         self.detect_local_deletes(sf, &seen_files, &seen_dirs).await;
-        self.recount_pending().await;
     }
 
     /// lfid for a local dir path relative to sync root (creates rows as needed).
@@ -1824,7 +1819,6 @@ impl Engine {
                             std::panic::AssertUnwindSafe(this.do_download(&job)),
                         )
                         .await;
-                        this.recount_pending().await;
                     });
                     continue;
                 }
@@ -1853,7 +1847,6 @@ impl Engine {
                             warn!("fuse upload {} panicked", path.display());
                             this.abort_fuse_upload(&path);
                         }
-                        this.recount_pending().await;
                     });
                     continue;
                 }
@@ -1875,7 +1868,6 @@ impl Engine {
                             std::panic::AssertUnwindSafe(this.do_upload(&job)),
                         )
                         .await;
-                        this.recount_pending().await;
                     });
                     continue;
                 }
