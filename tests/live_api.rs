@@ -75,6 +75,152 @@ async fn live_upload_download_roundtrip() {
 
 #[tokio::test]
 #[ignore]
+async fn live_upload_session() {
+    let c = client();
+    let name = format!("livetest-session-{}.bin", std::process::id());
+    // ~5 MiB split into uneven chunks to exercise offsets.
+    let payload: Vec<u8> = (0..5 * 1024 * 1024 + 12345u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+
+    let uploadid = c.create_upload().await.expect("upload_create");
+    println!("uploadid = {}", uploadid);
+
+    let split = 2 * 1024 * 1024 + 777;
+    c.upload_write_chunk(uploadid, 0, &payload[..split])
+        .await
+        .expect("write chunk 1");
+    c.upload_write_chunk(uploadid, split as u64, &payload[split..])
+        .await
+        .expect("write chunk 2");
+
+    let info = c.get_upload_info(uploadid).await;
+    println!("uploadinfo = {:?}", info);
+
+    let md = c
+        .upload_save(uploadid, 0, &name, None, None, false)
+        .await
+        .expect("upload_save");
+    let fid = md.file_id().expect("fileid");
+    println!("saved {} as fileid {} name={:?}", name, fid, md.name);
+
+    let st = c.stat_id(fid, false).await.expect("stat");
+    assert_eq!(st.size, Some(payload.len() as u64));
+
+    c.delete_file(fid).await.expect("delete");
+    println!("session upload ok, cleaned up");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_upload_session_conflict() {
+    let c = client();
+    let name = format!("livetest-conflict-{}.txt", std::process::id());
+
+    // First file via normal upload.
+    let md1 = c
+        .upload_file(0, &name, b"original".to_vec(), None, None)
+        .await
+        .expect("upload 1");
+    let fid1 = md1.file_id().expect("fileid");
+
+    // Second upload of the same name via session — does it overwrite,
+    // rename, or fail?
+    let uploadid = c.create_upload().await.expect("upload_create");
+    c.upload_write_chunk(uploadid, 0, b"replacement")
+        .await
+        .expect("write");
+    let res = c
+        .upload_save(uploadid, 0, &name, None, None, false)
+        .await;
+    match &res {
+        Ok(md) => println!("conflict save ok: fileid={:?} name={:?}", md.file_id(), md.name),
+        Err(e) => println!("conflict save err: {}", e),
+    }
+
+    // With renameifexists.
+    let uploadid2 = c.create_upload().await.expect("upload_create 2");
+    c.upload_write_chunk(uploadid2, 0, b"renamed copy")
+        .await
+        .expect("write 2");
+    let res2 = c
+        .upload_save(uploadid2, 0, &name, None, None, true)
+        .await;
+    match &res2 {
+        Ok(md) => println!("renameifexists save ok: fileid={:?} name={:?}", md.file_id(), md.name),
+        Err(e) => println!("renameifexists save err: {}", e),
+    }
+
+    // Cleanup whatever exists with this name.
+    if let Ok(list) = c.list_folder(Some(0), false).await {
+        for m in list {
+            if m.name.as_deref() == Some(name.as_str()) {
+                if let Some(fid) = m.file_id() {
+                    let _ = c.delete_file(fid).await;
+                }
+            }
+        }
+    }
+    let _ = fid1;
+    println!("conflict test done");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_upload_session_overwrite() {
+    let c = client();
+    let name = format!("livetest-overwrite-{}.txt", std::process::id());
+
+    // Original via session upload.
+    let up1 = c.create_upload().await.unwrap();
+    c.upload_write_chunk(up1, 0, b"original-content").await.unwrap();
+    let md1 = c.upload_save(up1, 0, &name, None, None, false).await.unwrap();
+    let fid1 = md1.file_id().unwrap();
+    println!("first: fileid={} name={:?}", fid1, md1.name);
+
+    // Same name again, no flags — overwrite or duplicate?
+    let up2 = c.create_upload().await.unwrap();
+    c.upload_write_chunk(up2, 0, b"REPLACED").await.unwrap();
+    let md2 = c.upload_save(up2, 0, &name, None, None, false).await.unwrap();
+    let fid2 = md2.file_id().unwrap();
+    println!("second: fileid={} name={:?} (same fileid={}?)", fid2, md2.name, fid1 == fid2);
+
+    // What does fid1 contain now?
+    if fid1 != fid2 {
+        let st = c.stat_id(fid1, false).await;
+        println!("fid1 still exists: {:?}", st.map(|m| m.size));
+    }
+    // Download fid2's content to confirm replacement took.
+    let link = c.get_file_link(fid2).await.unwrap();
+    println!("fid2 link hosts={}", link.hosts.len());
+
+    // Cleanup all with this name.
+    if let Ok(list) = c.list_folder(Some(0), false).await {
+        for m in list {
+            if m.name.as_deref() == Some(name.as_str()) {
+                if let Some(fid) = m.file_id() {
+                    let _ = c.delete_file(fid).await;
+                }
+            }
+        }
+    }
+    println!("overwrite test done");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_upload_info_probe() {
+    let c = client();
+    let up = c.create_upload().await.unwrap();
+    for m in ["uploadinfo", "getuploadinfo", "upload_info"] {
+        let r = c.call(m, &[("uploadid", up.to_string())]).await;
+        println!("{} -> {:?}", m, r.map(|x| x.fields));
+    }
+    let _ = c.call_ok("upload_save", &[("uploadid", up.to_string()), ("name", "probe-delete-me".into()), ("folderid", "0".into())]).await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn live_diff_smoke() {
     let res = client().diff(u64::MAX, 5, false).await.unwrap();
     println!("diff: diffid={} entries={}", res.diffid, res.entries.len());

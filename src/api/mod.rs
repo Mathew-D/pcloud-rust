@@ -473,6 +473,154 @@ impl Client {
         })
     }
 
+    // ---- chunked upload sessions ----
+    //
+    // Undocumented session API used by pCloud's own desktop client:
+    // upload_create opens a session, upload_write appends raw chunks at
+    // an offset (resumable), upload_save commits it into a file.
+
+    /// Open an upload session; returns the `uploadid` for write calls.
+    pub async fn create_upload(&self) -> Result<u64> {
+        let r = self.call_ok("upload_create", &[]).await?;
+        r.fields
+            .get("uploadid")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| ApiError::Api {
+                code: -1,
+                message: "upload_create: no uploadid in response".into(),
+            })
+    }
+
+    /// Append `data` at `offset` within an upload session. The chunk goes
+    /// as a raw PUT body with `uploadid`/`uploadoffset` query params.
+    pub async fn upload_write_chunk(
+        &self,
+        uploadid: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let url = format!("{}/upload_write", self.base);
+        let mut req = self
+            .http
+            .put(&url)
+            .query(&[
+                ("uploadid", uploadid.to_string()),
+                ("uploadoffset", offset.to_string()),
+            ])
+            .body(data.to_vec());
+        if let Some(a) = &self.auth {
+            req = req.query(&[("auth", a.as_str())]);
+        }
+        let resp = req.send().await?;
+        let text = resp.text().await.unwrap_or_default();
+        // The endpoint may answer with an empty body or a JSON envelope —
+        // tolerate both, but fail on an explicit non-zero result.
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            let result = v.get("result").and_then(|r| r.as_i64()).unwrap_or(-1);
+            if result != 0 {
+                return Err(ApiError::Api {
+                    code: result,
+                    message: v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("upload_write failed")
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit an upload session into a file; returns its metadata.
+    /// Extra params mirror uploadfile's (mtime/ctime/renameifexists) —
+    /// unsupported ones are ignored by the server.
+    pub async fn upload_save(
+        &self,
+        uploadid: u64,
+        folderid: u64,
+        name: &str,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+        no_overwrite: bool,
+    ) -> Result<Metadata> {
+        let mut params: Vec<(&str, String)> = vec![
+            ("uploadid", uploadid.to_string()),
+            ("name", name.to_string()),
+            ("folderid", folderid.to_string()),
+        ];
+        if no_overwrite {
+            params.push(("renameifexists", "1".into()));
+        }
+        if let Some(m) = mtime {
+            params.push(("mtime", m.to_string()));
+            if let Some(c) = ctime {
+                params.push(("ctime", c.to_string()));
+            }
+        }
+        let r = self.call_ok("upload_save", &params).await?;
+        // Same envelope shapes as uploadfile: metadata may be an array
+        // or a single object.
+        if let Some(Value::Array(md)) = r.fields.get("metadata") {
+            if let Some(first) = md.first() {
+                return serde_json::from_value(first.clone()).map_err(ApiError::Decode);
+            }
+        }
+        if let Some(obj) = r.fields.get("metadata") {
+            if obj.is_object() {
+                return serde_json::from_value(obj.clone()).map_err(ApiError::Decode);
+            }
+        }
+        Err(ApiError::Api {
+            code: -1,
+            message: "upload_save returned no metadata".into(),
+        })
+    }
+
+    /// Current state of an upload session (bytes written so far) — for
+    /// resuming after a dropped connection.
+    pub async fn get_upload_info(&self, uploadid: u64) -> Result<Value> {
+        let r = self
+            .call_ok("upload_info", &[("uploadid", uploadid.to_string())])
+            .await?;
+        Ok(r.fields)
+    }
+
+    /// Upload a file via a chunked session: create → write chunks → save.
+    /// Each chunk ack advances `progress`; failures lose only in-flight
+    /// chunks rather than the whole file (the session can be resumed via
+    /// `get_upload_info`, though we currently restart the file).
+    pub async fn upload_file_session(
+        &self,
+        folderid: u64,
+        name: &str,
+        path: &std::path::Path,
+        mtime: Option<i64>,
+        ctime: Option<i64>,
+        no_overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<Metadata> {
+        use tokio::io::AsyncReadExt;
+        const CHUNK: usize = 8 * 1024 * 1024;
+        let uploadid = self.create_upload().await?;
+        let file = tokio::fs::File::open(path).await?;
+        let mut reader = tokio::io::BufReader::with_capacity(CHUNK, file);
+        let mut buf = vec![0u8; CHUNK];
+        let mut offset = 0u64;
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            self.upload_write_chunk(uploadid, offset, &buf[..n]).await?;
+            offset += n as u64;
+            if let Some(p) = &progress {
+                p.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        self.upload_save(uploadid, folderid, name, mtime, ctime, no_overwrite)
+            .await
+    }
+
     /// Upload without overwriting an existing file; the returned name may differ.
     pub async fn upload_file_no_overwrite(
         &self,

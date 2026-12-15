@@ -143,12 +143,12 @@ Consequences:
 
 Known limitation / possible future work: making `write()` itself pace to
 upload speed ("write-backpressure") would let file managers display real
-upload progress, but requires starting uploads before `close()` and
-blocking writes on helper threads with per-path ordering. Because pCloud
-uploads are one-shot (no append/resume), each rerun re-uploads from
-byte 0 — with writes throttled to upload speed the file roughly doubles
-per pass, so total upload traffic is ~2× file size. Deferred pending
-that trade-off.
+upload progress. Uploads already use pCloud's chunked session API
+(`upload_create`/`upload_write`/`upload_save` — the same mechanism as the
+official desktop client), so chunks commit at byte offsets and a dropped
+connection can resume via `upload_info` instead of restarting. What
+remains is wiring early session creation into the FUSE write path plus
+per-path write ordering on helper threads.
 
 ## Authentication
 

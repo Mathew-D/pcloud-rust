@@ -1980,9 +1980,9 @@ impl Engine {
         use std::os::unix::fs::MetadataExt;
         let mtime = Some(metadata.mtime());
         let ctime = mtime;
-        // Streamed upload — the file isn't buffered fully in memory.
+        // Chunked session upload — resumable, streamed, per-chunk progress.
         match client
-            .upload_file_path(
+            .upload_file_session(
                 folderid,
                 &name,
                 &job.path,
@@ -2188,7 +2188,7 @@ impl Engine {
         use std::os::unix::fs::MetadataExt;
         let mtime = Some(fmeta.mtime());
         let md = client
-            .upload_file_path(
+            .upload_file_session(
                 spec.parent_fid,
                 &spec.name,
                 &spec.path,

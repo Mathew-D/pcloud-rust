@@ -2158,9 +2158,13 @@ mod tests {
                     "folderid": 42, "parentfolderid": 0, "name": "stage",
                     "isfolder": true, "modified": 100
                 }),
-                "/uploadfile" => {
+                "/upload_create" => {
+                    return MockResponse::ok_json(&serde_json::json!({"uploadid": 555}))
+                }
+                "/upload_write" => return MockResponse::ok_json(&serde_json::json!({})),
+                "/upload_save" => {
                     assert_eq!(req.q("renameifexists"), Some("1"));
-                    if req.q("filename") == Some("bad") {
+                    if req.q("name") == Some("bad") {
                         return MockResponse::ok_json(&serde_json::json!({"result": 2008, "error": "quota"}));
                     }
                     return MockResponse::ok_json(&serde_json::json!({"metadata": [{
@@ -2238,7 +2242,7 @@ mod tests {
         fs.drain_fuse_done();
         assert!(fs.handles.lock().unwrap().get(&7).unwrap().upload_error.is_some());
         assert!(fs.local_objs.lock().unwrap().contains_key(&failed_ino));
-        assert_eq!(server.seen().iter().filter(|r| r.endpoint == "/uploadfile" && r.q("filename") == Some("bad")).count(), 1);
+        assert_eq!(server.seen().iter().filter(|r| r.endpoint == "/upload_save" && r.q("name") == Some("bad")).count(), 1);
     }
 
     #[test]
