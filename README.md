@@ -113,6 +113,43 @@ log-reopen for logrotate.
 - File content is cached under `~/.pcloud/Cache/fs/` and evicted LRU-style
   past `--cache-size` (see LOG-MANAGEMENT.md).
 
+## FUSE write & upload semantics
+
+Writes through the mount are staged to a local tmp file and uploaded
+asynchronously by the engine's transfer workers (shared budget with
+downloads and sync-folder uploads, `--max-inflight`, default 4,
+downloads first). `flush()`/`release()`/`close()` return as soon as the
+data is staged locally; `fsync()` blocks the calling process until the
+upload completes, so it remains a real durability point. Blocking work
+(upload waits, remote-file downloads on open/truncate, remote
+delete/rename) runs on helper threads so a slow pCloud connection never
+freezes unrelated filesystem operations.
+
+Consequences:
+
+- File-manager copy dialogs finish quickly; the upload continues in the
+  background. Queued/in-flight bytes and per-file progress are visible
+  via `pcloudrs status`, the `transfers` RPC, and the tray's live
+  progress dialog.
+- A file manager that `fsync()`s before reporting "done" (e.g. Nautilus)
+  will show the copy as running for the whole upload — the dialog
+  duration *is* the upload time, but it cannot show a percentage:
+  `fsync()` carries no progress channel and there is no POSIX/FUSE way
+  to report background-upload progress to the writing application.
+- Writes landing while an upload for the same path is in flight trigger
+  a rerun pass that overwrites the just-created remote file; `unlink`,
+  `rename`, and `destroy_inode` wait out in-flight uploads first so
+  deleted files can't be resurrected.
+
+Known limitation / possible future work: making `write()` itself pace to
+upload speed ("write-backpressure") would let file managers display real
+upload progress, but requires starting uploads before `close()` and
+blocking writes on helper threads with per-path ordering. Because pCloud
+uploads are one-shot (no append/resume), each rerun re-uploads from
+byte 0 — with writes throttled to upload speed the file roughly doubles
+per pass, so total upload traffic is ~2× file size. Deferred pending
+that trade-off.
+
 ## Authentication
 
 - Stored auth token in `data.db` is tried first (survives restarts)
