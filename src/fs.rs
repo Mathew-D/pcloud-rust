@@ -184,6 +184,34 @@ impl PcloudFs {
         Ok(rt.block_on(future))
     }
 
+    /// `deletefolder` with retries — pCloud's remote folder listing lags
+    /// a just-completed rename/delete by a few seconds, so an immediate
+    /// rmdir can hit "Folder is not empty" (2006) on a directory that is
+    /// actually empty. File managers hit this constantly after a copy
+    /// (move out of temp dir → rmdir temp dir) and report the transfer
+    /// as partial when it fails.
+    fn delete_folder_when_empty(
+        &self,
+        client: &crate::api::Client,
+        fid: u64,
+    ) -> anyhow::Result<()> {
+        for attempt in 0..6 {
+            match self.run_remote(client.delete_folder(fid, false)) {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    let not_empty = msg.contains("not empty") || msg.contains("2006");
+                    if !not_empty || attempt == 5 {
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        unreachable!()
+    }
+
     fn create_remote_folder(&self, parent: u64, name: &str) -> anyhow::Result<u64> {
         let client = self.client()?;
         let md = self.run_remote(client.create_folder(parent, name))??;
@@ -849,7 +877,7 @@ impl PcloudFs {
                     anyhow::bail!("directory not empty");
                 }
                 let client = self.client()?;
-                self.run_remote(client.delete_folder(fid, false))??;
+                self.delete_folder_when_empty(&client, fid)?;
                 self.db.execute("DELETE FROM folder WHERE id=?1", &[&fid])?;
             }
             _ => anyhow::bail!("cannot remove inode"),
@@ -1035,6 +1063,60 @@ impl PcloudFs {
             .retain(|(i, _, _)| *i != child);
         self.ino_map.lock().unwrap().remove(&child);
         crate::fs_event!("UNLINK", &name.to_string_lossy());
+        Ok(())
+    }
+
+    /// rmdir body — runs on a helper thread since deletefolder can
+    /// block for seconds on the not-empty retries. Returns an errno.
+    fn do_rmdir(&self, parent: u64, name: &OsStr) -> Result<(), i32> {
+        let Some(child) = self.lookup_child(parent, name) else {
+            return Err(libc::ENOENT);
+        };
+        match self.kind_of(child) {
+            Some(InoKind::Folder(fid)) => {
+                let has_remote_kids = self
+                    .db
+                    .with_conn(|c| {
+                        c.query_row(
+                            "SELECT (SELECT COUNT(*) FROM folder WHERE parentfolderid=?1) + \
+                             (SELECT COUNT(*) FROM file WHERE parentfolderid=?1)",
+                            rusqlite::params![fid],
+                            |r| r.get::<_, i64>(0),
+                        )
+                    })
+                    .unwrap_or(1)
+                    > 0;
+                let has_local_kids = self
+                    .local_children
+                    .lock()
+                    .unwrap()
+                    .get(&child)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                if has_remote_kids || has_local_kids {
+                    return Err(libc::ENOTEMPTY);
+                }
+                let result = (|| -> anyhow::Result<()> {
+                    let client = self.client()?;
+                    self.delete_folder_when_empty(&client, fid)?;
+                    self.db.execute("DELETE FROM folder WHERE id=?1", &[&fid])?;
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    warn!("delete folder failed: {e}");
+                    return Err(libc::EIO);
+                }
+            }
+            _ => return Err(libc::ENOTDIR),
+        }
+        self.local_children
+            .lock()
+            .unwrap()
+            .entry(parent)
+            .or_default()
+            .retain(|(i, _, _)| *i != child);
+        self.ino_map.lock().unwrap().remove(&child);
+        crate::fs_event!("RMDIR", &name.to_string_lossy());
         Ok(())
     }
 
@@ -1728,61 +1810,14 @@ impl Filesystem for PcloudFs {
 
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         self.drain_fuse_done();
-        let Some(child) = self.lookup_child(parent, name) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        match self.kind_of(child) {
-            Some(InoKind::Folder(fid)) => {
-                let has_remote_kids = self
-                    .db
-                    .with_conn(|c| {
-                        c.query_row(
-                            "SELECT (SELECT COUNT(*) FROM folder WHERE parentfolderid=?1) + \
-                             (SELECT COUNT(*) FROM file WHERE parentfolderid=?1)",
-                            rusqlite::params![fid],
-                            |r| r.get::<_, i64>(0),
-                        )
-                    })
-                    .unwrap_or(1)
-                    > 0;
-                let has_local_kids = self
-                    .local_children
-                    .lock()
-                    .unwrap()
-                    .get(&child)
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                if has_remote_kids || has_local_kids {
-                    reply.error(libc::ENOTEMPTY);
-                    return;
-                }
-                let result = (|| -> anyhow::Result<()> {
-                    let client = self.client()?;
-                    self.run_remote(client.delete_folder(fid, false))??;
-                    self.db.execute("DELETE FROM folder WHERE id=?1", &[&fid])?;
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    warn!("delete folder failed: {e}");
-                    reply.error(libc::EIO);
-                    return;
-                }
-            }
-            _ => {
-                reply.error(libc::ENOTDIR);
-                return;
-            }
-        }
-        self.local_children
-            .lock()
-            .unwrap()
-            .entry(parent)
-            .or_default()
-            .retain(|(i, _, _)| *i != child);
-        self.ino_map.lock().unwrap().remove(&child);
-        crate::fs_event!("RMDIR", &name.to_string_lossy());
-        reply.ok();
+        let name = name.to_os_string();
+        let fs = self.clone();
+        // deletefolder can block for seconds with the not-empty retries —
+        // keep it off the dispatch thread like unlink/rename.
+        std::thread::spawn(move || match fs.do_rmdir(parent, &name) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        });
     }
 
     /// Rename `name` under `parent` to `newname` under `newparent`;

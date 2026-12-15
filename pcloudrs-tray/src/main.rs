@@ -273,9 +273,19 @@ fn show_pending_transfers() {
                 let size = t["size"].as_u64().unwrap_or(0);
                 let done = t["done"].as_u64().unwrap_or(0);
                 present.insert(name.clone());
-                if !seen.contains_key(&name) {
-                    seen.insert(name, size);
-                    total += size;
+                // Streaming uploads grow `size` as the file is written —
+                // grow `total` with it or the bar pins at 100% early.
+                match seen.get_mut(&name) {
+                    Some(s) => {
+                        if size > *s {
+                            total += size - *s;
+                            *s = size;
+                        }
+                    }
+                    None => {
+                        seen.insert(name, size);
+                        total += size;
+                    }
                 }
                 in_flight_done += done.min(size);
                 left += size.saturating_sub(done);
@@ -294,12 +304,26 @@ fn show_pending_transfers() {
             } else {
                 0
             };
-            let label = format!(
-                "{} left — {} transfer{}",
-                human_bytes(left),
-                rows.len(),
-                if rows.len() == 1 { "" } else { "s" }
-            );
+            // Single transfer: show the file's own upload progress —
+            // `size` is the staged size so far (final once closed).
+            let label = if rows.len() == 1 {
+                let t = &rows[0];
+                let name = t["name"].as_str().unwrap_or("transfer");
+                let size = t["size"].as_u64().unwrap_or(0);
+                let done = t["done"].as_u64().unwrap_or(0);
+                format!(
+                    "{} — {}/{} uploaded",
+                    name,
+                    human_bytes(done.min(size)),
+                    human_bytes(size)
+                )
+            } else {
+                format!(
+                    "{} left — {} transfers",
+                    human_bytes(left),
+                    rows.len()
+                )
+            };
             // zenity --progress protocol: "PCT" line then "# text" line.
             if writeln!(stdin, "{}\n# {}", pct, label).is_err() {
                 break; // user closed the dialog
