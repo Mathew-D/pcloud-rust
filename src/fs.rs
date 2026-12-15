@@ -36,8 +36,6 @@ const ROOT_INO: u64 = 1;
 /// write backpressure that makes file-manager progress reflect the
 /// real upload instead of local-disk speed.
 const FUSE_WRITE_HIGH_WATER: u64 = 64 * 1024 * 1024;
-/// Deferred writes resume once the un-uploaded tail drains below this.
-const FUSE_WRITE_LOW_WATER: u64 = 16 * 1024 * 1024;
 /// Staging files larger than this get an early streaming upload
 /// session so chunks flow while the file is still being written.
 const FUSE_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
@@ -88,6 +86,11 @@ struct Handle {
     remote_fileid: Option<u64>,
     dirty: bool,
     upload_error: Option<String>,
+    /// Serializes deferred writes for this handle so each is admitted
+    /// only while it keeps the un-uploaded tail under the high-water
+    /// mark — writes then release at the upload rate instead of in
+    /// bursts when the queue drains.
+    write_gate: Arc<std::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -1296,6 +1299,7 @@ impl PcloudFs {
                 remote_fileid,
                 dirty: write && trunc,
                 upload_error: None,
+                write_gate: Arc::new(std::sync::Mutex::new(())),
             },
         );
         Ok(fh)
@@ -1332,7 +1336,10 @@ impl PcloudFs {
     /// high-water mark: wait for the streaming upload to drain, then
     /// perform the write on this helper thread so the FUSE dispatch
     /// loop stays responsive. The kernel's inflight-request window
-    /// bounds how many of these can pile up.
+    /// bounds how many of these can pile up. Writes are serialized
+    /// per handle and each is admitted only while it keeps the
+    /// un-uploaded tail under the high-water mark, so the file
+    /// manager sees a steady upload-rate stream instead of bursts.
     #[allow(clippy::too_many_arguments)]
     fn deferred_write(
         &self,
@@ -1344,6 +1351,21 @@ impl PcloudFs {
         data: Vec<u8>,
         reply: ReplyWrite,
     ) {
+        let gate = {
+            let handles = self.handles.lock().unwrap();
+            match handles.get(&fh) {
+                None => {
+                    reply.error(libc::EBADF);
+                    return;
+                }
+                Some(h) if h.upload_error.is_some() => {
+                    reply.error(libc::EIO);
+                    return;
+                }
+                Some(h) => h.write_gate.clone(),
+            }
+        };
+        let _gate = gate.lock().unwrap();
         let deadline = std::time::Instant::now() + FUSE_WRITE_WAIT_MAX;
         loop {
             {
@@ -1364,7 +1386,7 @@ impl PcloudFs {
                 .map(|m| m.len())
                 .unwrap_or(0)
                 .saturating_sub(self.engine.fuse_uploaded_for(&path));
-            if pending <= FUSE_WRITE_LOW_WATER
+            if pending + data.len() as u64 <= FUSE_WRITE_HIGH_WATER
                 || !self.engine.fuse_upload_active(&path)
                 || std::time::Instant::now() >= deadline
             {
@@ -1744,6 +1766,7 @@ impl Filesystem for PcloudFs {
                         remote_fileid,
                         dirty: existing.is_none() || flags & O_TRUNC != 0,
                         upload_error: None,
+                        write_gate: Arc::new(std::sync::Mutex::new(())),
                     },
                 );
                 if existing.is_none() {
@@ -2416,6 +2439,7 @@ mod tests {
         let bad_path = dir.join("bad");
         fs.handles.lock().unwrap().insert(7, Handle {
             path: bad_path.clone(), remote_fileid: None, dirty: true, upload_error: None,
+            write_gate: Arc::new(std::sync::Mutex::new(())),
         });
         let rx = fs.enqueue_upload_path(&bad_path, None, failed_ino).unwrap();
         let res = rt.block_on(async {
@@ -2436,11 +2460,13 @@ mod tests {
         std::fs::write(&p, b"x").unwrap();
         fs.handles.lock().unwrap().insert(
             7,
-            Handle { path: p.clone(), remote_fileid: None, dirty: true, upload_error: None },
+            Handle { path: p.clone(), remote_fileid: None, dirty: true, upload_error: None,
+                write_gate: Arc::new(std::sync::Mutex::new(())) },
         );
         fs.handles.lock().unwrap().insert(
             8,
-            Handle { path: p.clone(), remote_fileid: Some(5), dirty: false, upload_error: None },
+            Handle { path: p.clone(), remote_fileid: Some(5), dirty: false, upload_error: None,
+                write_gate: Arc::new(std::sync::Mutex::new(())) },
         );
         let (path, fid) = fs.take_dirty(7).unwrap();
         assert_eq!(path, p);
