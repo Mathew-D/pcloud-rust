@@ -81,6 +81,15 @@ impl Tray for TrayState {
         }
     }
 
+    /// Left-click: open the mounted drive in the file manager.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        if self.mounted {
+            open_mount();
+        } else {
+            show_info("pCloud drive is not mounted.");
+        }
+    }
+
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let mut items: Vec<ksni::MenuItem<Self>> = vec![
             StandardItem {
@@ -235,7 +244,6 @@ fn show_pending_transfers() {
             .args([
                 "--progress",
                 "--auto-close",
-                "--no-cancel",
                 "--title=pcloudrs — transfers",
                 "--text=Starting…",
             ])
@@ -484,6 +492,12 @@ fn show_error(message: &str) {
     {
         eprintln!("Could not show error: {error}");
     }
+}
+
+fn show_info(message: &str) {
+    let _ = std::process::Command::new("zenity")
+        .args(["--info", "--title=pcloudrs", &format!("--text={message}")])
+        .status();
 }
 
 fn open_mount() {
